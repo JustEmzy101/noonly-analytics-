@@ -1,0 +1,29 @@
+# Stage 1: Build the DNF package manager environment
+FROM redhat/ubi9:latest AS dnf-builder
+
+RUN mkdir -p /mnt/rootfs
+
+# Install full dnf, python3, and required package libraries into a separate directory
+RUN dnf install -y --installroot=/mnt/rootfs dnf python3 \
+    --releasever=9 --setopt=install_weak_deps=false \
+    && dnf clean all
+
+# Stage 2: Target the official Trino 475 image and merge everything
+FROM trinodb/trino:475
+
+# Switch to root to perform file copies and configure packages
+USER root
+
+# Copy the full-fledged dnf, python, and system libraries over
+COPY --from=dnf-builder /mnt/rootfs/usr/ /usr/
+COPY --from=dnf-builder /mnt/rootfs/var/lib/dnf/ /var/lib/dnf/
+COPY --from=dnf-builder /mnt/rootfs/var/lib/rpm/ /var/lib/rpm/
+# Force dnf to populate its cache and establish package management structures
+RUN dnf clean all && \
+    dnf makecache && \
+    dnf install -y findutils vim-enhanced net-tools && \
+    dnf clean all
+
+# Switch back to the standard trino user so the cluster runs safely
+USER trino
+RUN dnf --version && find --version && vim --version && netstat --version

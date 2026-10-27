@@ -1,0 +1,36 @@
+# Local secrets and environment overrides
+.env
+.env.*
+!.env.example
+config/superset/.env
+
+# Generated certificates, keys and keystores
+certs/
+*.pem
+*.key
+*.crt
+*.p12
+*.jks
+*.jceks
+*.keystore
+*.truststore
+
+# Generated Ranger policy exports
+Ranger_Policies_*.json
+
+# Local session transcripts
+session*.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+*.log

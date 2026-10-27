@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+
+certs/
+docs/
+scripts/
+README.md
+
+__pycache__/
+*.py[cod]
+*.log

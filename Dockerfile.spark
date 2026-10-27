@@ -1,0 +1,59 @@
+FROM maven:3.9.9-eclipse-temurin-17 AS builder
+
+ARG ICEBERG_VERSION=1.11.0
+ARG NESSIE_EXTENSIONS_VERSION=0.105.3
+ARG SPARK_KAFKA_CONNECTOR_VERSION=3.5.9
+
+WORKDIR /opt/build
+
+RUN mkdir -p /opt/jars
+
+RUN mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+    -Dartifact=org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:${ICEBERG_VERSION} \
+    -DoutputDirectory=/opt/jars
+
+RUN mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+    -Dartifact=org.apache.iceberg:iceberg-aws-bundle:${ICEBERG_VERSION} \
+    -DoutputDirectory=/opt/jars
+
+RUN mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+    -Dartifact=org.projectnessie.nessie-integrations:nessie-spark-extensions-3.5_2.12:${NESSIE_EXTENSIONS_VERSION} \
+    -DoutputDirectory=/opt/jars
+
+RUN mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+    -Dartifact=org.apache.hadoop:hadoop-aws:3.3.4 \
+    -DoutputDirectory=/opt/jars
+
+RUN mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+    -Dartifact=com.amazonaws:aws-java-sdk-bundle:1.12.262 \
+    -DoutputDirectory=/opt/jars
+
+RUN printf '%s\n' \
+    '<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">' \
+    '  <modelVersion>4.0.0</modelVersion>' \
+    '  <groupId>local.build</groupId>' \
+    '  <artifactId>spark-kafka-deps</artifactId>' \
+    '  <version>1.0.0</version>' \
+    '  <dependencies>' \
+    '    <dependency>' \
+    '      <groupId>org.apache.spark</groupId>' \
+    '      <artifactId>spark-sql-kafka-0-10_2.12</artifactId>' \
+    '      <version>'"${SPARK_KAFKA_CONNECTOR_VERSION}"'</version>' \
+    '    </dependency>' \
+    '  </dependencies>' \
+    '</project>' \
+    > /opt/build/kafka-deps-pom.xml
+
+RUN mvn -B -f /opt/build/kafka-deps-pom.xml \
+    org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+    -DoutputDirectory=/opt/jars \
+    -DincludeScope=runtime
+
+FROM apache/spark:3.5.9-scala2.12-java17-python3-r-ubuntu@sha256:2442368ef4a5ca60e81604cf48d22d847344d009237cd21a1943b060278898bb
+
+USER root
+
+COPY --from=builder /opt/jars/ /opt/spark/jars/
+COPY config/spark/spark-defaults.conf /opt/spark/conf/spark-defaults.conf
+
+USER spark

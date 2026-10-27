@@ -1,0 +1,494 @@
+import logging
+import os
+import socket
+import time
+
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+from payload_validation import classify_payload
+
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("spark-kafka-to-iceberg")
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+APP_NAME = os.getenv("SPARK_APP_NAME", "spark-kafka-to-iceberg")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "events")
+KAFKA_STARTING_OFFSETS = os.getenv("KAFKA_STARTING_OFFSETS", "earliest")
+MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "50000")
+TRIGGER_INTERVAL = os.getenv("TRIGGER_INTERVAL", "30 seconds")
+ICEBERG_CATALOG = os.getenv("ICEBERG_CATALOG", "nessie")
+ICEBERG_NAMESPACE = os.getenv("ICEBERG_NAMESPACE", "streaming")
+ICEBERG_TABLE = os.getenv("ICEBERG_TABLE", "events")
+NESSIE_REF = os.getenv("NESSIE_REF", "main")
+S3_BUCKET = os.getenv("S3_BUCKET", "warehouse")
+S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://minio:9000")
+CHECKPOINT_LOCATION = os.getenv(
+    "CHECKPOINT_LOCATION",
+    f"s3a://{S3_BUCKET}/_checkpoints/streaming/events",
+)
+OUTPUT_SHUFFLE_PARTITIONS = os.getenv("OUTPUT_SHUFFLE_PARTITIONS", "2")
+WAIT_FOR_KAFKA_ATTEMPTS = int(os.getenv("WAIT_FOR_KAFKA_ATTEMPTS", "60"))
+WAIT_FOR_KAFKA_DELAY_SECONDS = int(os.getenv("WAIT_FOR_KAFKA_DELAY_SECONDS", "5"))
+
+MERGE_TOLERANCE_DAYS = int(os.getenv("MERGE_TOLERANCE_DAYS", "1"))
+EVENT_TS_MAX_FUTURE_MINUTES = int(os.getenv("EVENT_TS_MAX_FUTURE_MINUTES", "5"))
+EVENT_TS_MAX_AGE_DAYS = int(os.getenv("EVENT_TS_MAX_AGE_DAYS", "30"))
+COMPACT_EVERY = int(os.getenv("COMPACT_EVERY_N_BATCHES", "10"))    # ~5 min at 30s
+SNAPSHOT_EXPIRE_MINUTES = int(os.getenv("SNAPSHOT_EXPIRE_MINUTES", "30"))
+SNAPSHOT_RETAIN_LAST = int(os.getenv("SNAPSHOT_RETAIN_LAST", "2"))
+ORPHAN_CLEANUP_INTERVAL_SECONDS = int(os.getenv("ORPHAN_CLEANUP_INTERVAL_SECONDS", "7200"))
+ORPHAN_OLDER_THAN_MINUTES = int(os.getenv("ORPHAN_OLDER_THAN_MINUTES", "120"))
+
+FULL_TABLE_NAME = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"
+REJECTED_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.events_rejected"
+PROC_TABLE = f"{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"  # for CALL procedures
+
+EVENT_SCHEMA = T.StructType(
+    [
+        T.StructField("event_id", T.StringType(), False),
+        T.StructField("producer_id", T.StringType(), True),
+        T.StructField("sequence_number", T.IntegerType(), True),
+        T.StructField("event_type", T.StringType(), True),
+        T.StructField("customer_id", T.IntegerType(), True),
+        T.StructField("product_id", T.IntegerType(), True),
+        T.StructField("product_category", T.StringType(), True),
+        T.StructField("quantity", T.IntegerType(), True),
+        T.StructField("unit_price", T.DoubleType(), True),
+        T.StructField("total_amount", T.DoubleType(), True),
+        T.StructField("event_ts", T.StringType(), True),
+    ]
+)
+
+TARGET_COLUMNS = [
+    "event_id", "producer_id", "sequence_number", "event_type", "customer_id",
+    "product_id", "product_category", "quantity", "unit_price", "total_amount",
+    "event_ts", "event_date", "kafka_key", "kafka_partition", "kafka_offset",
+    "kafka_timestamp", "ingest_ts", "raw_payload",
+]
+
+
+# --------------------------------------------------------------------------- #
+# Setup
+# --------------------------------------------------------------------------- #
+def wait_for_kafka() -> None:
+    host, port = KAFKA_BOOTSTRAP_SERVERS.split(":", 1)
+    port_number = int(port)
+
+    for attempt in range(1, WAIT_FOR_KAFKA_ATTEMPTS + 1):
+        try:
+            logger.info(
+                "Waiting for Kafka at %s (attempt %s/%s)",
+                KAFKA_BOOTSTRAP_SERVERS,
+                attempt,
+                WAIT_FOR_KAFKA_ATTEMPTS,
+            )
+            with socket.create_connection((host, port_number), timeout=5):
+                logger.info("Kafka is reachable at %s", KAFKA_BOOTSTRAP_SERVERS)
+                return
+        except OSError:
+            time.sleep(WAIT_FOR_KAFKA_DELAY_SECONDS)
+
+    raise RuntimeError(f"Kafka at {KAFKA_BOOTSTRAP_SERVERS} did not become reachable in time")
+
+
+spark = (
+    SparkSession.builder.appName(APP_NAME)
+    .config("spark.sql.session.timeZone", "Africa/Cairo")
+    .config("spark.sql.shuffle.partitions", OUTPUT_SHUFFLE_PARTITIONS)
+    .config("spark.sql.catalog.nessie.warehouse", f"s3://{S3_BUCKET}/")
+    .config("spark.sql.catalog.nessie.ref", NESSIE_REF)
+    .config("spark.sql.catalog.nessie.s3.endpoint", S3_ENDPOINT)
+    .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+    .config(
+        "spark.hadoop.fs.s3a.aws.credentials.provider",
+        "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
+    )
+    .getOrCreate()
+)
+spark.sparkContext.setLogLevel("WARN")
+spark.sparkContext.addPyFile(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "payload_validation.py")
+)
+
+
+def _build_payload_classifier(max_future_minutes: int, max_age_days: int):
+    def _classify(raw_value, kafka_key, now_epoch):
+        try:
+            return classify_payload(
+                raw_value,
+                kafka_key,
+                int(now_epoch),
+                max_future_minutes,
+                max_age_days,
+            )
+        except Exception:
+            return "validation_error"
+
+    return F.udf(_classify, T.StringType())
+
+
+classify_payload_udf = _build_payload_classifier(
+    EVENT_TS_MAX_FUTURE_MINUTES, EVENT_TS_MAX_AGE_DAYS
+)
+
+
+def ensure_target_table() -> None:
+    logger.info("Ensuring namespace and Iceberg tables exist")
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}")
+    spark.sql(
+        f"""
+        CREATE TABLE IF NOT EXISTS {FULL_TABLE_NAME} (
+            event_id STRING,
+            producer_id STRING,
+            sequence_number INT,
+            event_type STRING,
+            customer_id INT,
+            product_id INT,
+            product_category STRING,
+            quantity INT,
+            unit_price DOUBLE,
+            total_amount DOUBLE,
+            event_ts TIMESTAMP,
+            event_date DATE,
+            kafka_key STRING,
+            kafka_partition INT,
+            kafka_offset BIGINT,
+            kafka_timestamp TIMESTAMP,
+            ingest_ts TIMESTAMP,
+            raw_payload STRING
+        )
+        USING iceberg
+        PARTITIONED BY (days(event_ts))
+        TBLPROPERTIES (
+            'format-version'='2',
+            'gc.enabled'='true',
+            'write.format.default'='parquet',
+            'write.parquet.compression-codec'='zstd',
+            'write.target-file-size-bytes'='134217728',
+            'write.distribution-mode'='hash',
+            'write.delete.mode'='merge-on-read',
+            'write.update.mode'='merge-on-read',
+            'write.merge.mode'='merge-on-read'
+        )
+        """
+    )
+    spark.sql(
+        f"""
+        CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
+            reject_reason   STRING,
+            kafka_key       STRING,
+            kafka_partition INT,
+            kafka_offset    BIGINT,
+            kafka_timestamp TIMESTAMP,
+            raw_payload     STRING,
+            rejected_ts     TIMESTAMP,
+            batch_id        BIGINT
+        )
+        USING iceberg
+        PARTITIONED BY (days(rejected_ts))
+        TBLPROPERTIES (
+            'format-version'='2',
+            'gc.enabled'='true',
+            'write.parquet.compression-codec'='zstd'
+        )
+        """
+    )
+    # Nessie sets gc.enabled=false as a catalog default. This demo does not
+    # rely on old Nessie history and needs Iceberg's expire/orphan procedures,
+    # so opt in explicitly on existing tables as well as newly created ones.
+    for table_name in (FULL_TABLE_NAME, REJECTED_TABLE):
+        row = spark.sql(f"SHOW TBLPROPERTIES {table_name} ('gc.enabled')").first()
+        if row is None or row["value"] != "true":
+            spark.sql(
+                f"ALTER TABLE {table_name} SET TBLPROPERTIES ('gc.enabled'='true')"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# Batch processing
+# --------------------------------------------------------------------------- #
+def write_rejected(rejected_df, batch_id: int) -> None:
+    """Idempotent write to the dead-letter table (dedupe on Kafka coordinates)."""
+    out = rejected_df.select(
+        "reject_reason",
+        "kafka_key",
+        "kafka_partition",
+        "kafka_offset",
+        "kafka_timestamp",
+        "raw_payload",
+        F.current_timestamp().alias("rejected_ts"),
+        F.lit(batch_id).cast("bigint").alias("batch_id"),
+    )
+
+    n = out.count()  # cheap: the batch is persisted by the caller
+    if n == 0:
+        return
+    logger.warning("Batch %s: %s rejected rows", batch_id, n)
+
+    session = out.sparkSession  # the batch's cloned session, where the view lives
+    view = f"rejected_batch_{batch_id}"
+    out.createOrReplaceTempView(view)
+    try:
+        session.sql(
+            f"""
+            MERGE INTO {REJECTED_TABLE} AS t
+            USING {view} AS s
+            ON  t.kafka_partition = s.kafka_partition
+            AND t.kafka_offset    = s.kafka_offset
+            WHEN NOT MATCHED THEN INSERT *
+            """
+        )
+    finally:
+        session.catalog.dropTempView(view)
+
+
+def ingest_batch(batch_df, batch_id: int) -> None:
+    batch_df = batch_df.persist()  # one Kafka read instead of several
+    session = batch_df.sparkSession
+    try:
+        if not batch_df.head(1):
+            logger.info("Batch %s is empty, skipping", batch_id)
+            return
+
+        now_epoch = int(time.time())
+        classified = batch_df.withColumn(
+            "reject_reason",
+            F.coalesce(
+                classify_payload_udf(
+                    F.col("raw_value"),
+                    F.col("kafka_key"),
+                    F.lit(now_epoch),
+                ),
+                F.when(F.col("event_ts").isNull(), "unparseable_event_ts"),
+            ),
+        )
+
+        duplicate_window = Window.partitionBy("event_id").orderBy(
+            F.col("kafka_partition").asc_nulls_last(),
+            F.col("kafka_offset").asc_nulls_last(),
+        )
+        classified = classified.withColumn(
+            "_duplicate_rn", F.row_number().over(duplicate_window)
+        ).withColumn(
+            "reject_reason",
+            F.when(
+                F.col("reject_reason").isNull() & (F.col("_duplicate_rn") > 1),
+                "duplicate_event_id",
+            ).otherwise(F.col("reject_reason")),
+        )
+
+        write_rejected(classified.filter("reject_reason IS NOT NULL"), batch_id)
+
+        valid = classified.filter("reject_reason IS NULL")
+
+        # Deterministic dedupe: newest event_ts wins, Kafka fields break ties
+        w = Window.partitionBy("event_id").orderBy(
+            F.col("event_ts").desc(),
+            F.col("kafka_timestamp").desc(),
+            F.col("kafka_partition").desc(),
+            F.col("kafka_offset").desc(),
+        )
+        incoming = (
+            valid.withColumn("_rn", F.row_number().over(w))
+            .filter("_rn = 1")
+            .select(*TARGET_COLUMNS)
+        )
+
+        # Min/max bounds on event_ts so the MERGE only touches nearby partitions
+        fmt = "yyyy-MM-dd HH:mm:ss"
+        tol = MERGE_TOLERANCE_DAYS
+        bounds = incoming.agg(
+            F.date_format(
+                F.date_trunc("day", F.min("event_ts")) - F.expr(f"INTERVAL {tol} DAYS"),
+                fmt,
+            ).alias("lo"),
+            F.date_format(
+                F.date_trunc("day", F.max("event_ts")) + F.expr(f"INTERVAL {tol + 1} DAYS"),
+                fmt,
+            ).alias("hi"),
+        ).first()
+
+        if bounds["lo"] is None:
+            logger.info("Batch %s: no valid rows after filtering", batch_id)
+            return
+
+        view = f"incoming_events_batch_{batch_id}"
+        incoming.createOrReplaceTempView(view)
+        try:
+            logger.info(
+                "Merging batch %s into %s (event_ts in [%s, %s))",
+                batch_id, FULL_TABLE_NAME, bounds["lo"], bounds["hi"],
+            )
+            session.sql(
+                f"""
+                MERGE INTO {FULL_TABLE_NAME} AS target
+                USING {view} AS source
+                ON  target.event_ts >= TIMESTAMP '{bounds["lo"]}'
+                AND target.event_ts <  TIMESTAMP '{bounds["hi"]}'
+                AND target.event_id = source.event_id
+                WHEN MATCHED AND source.event_ts >= target.event_ts THEN UPDATE SET *
+                WHEN NOT MATCHED THEN INSERT *
+                """
+            )
+        finally:
+            session.catalog.dropTempView(view)
+    finally:
+        batch_df.unpersist()
+
+
+# --------------------------------------------------------------------------- #
+# Maintenance (runs inside foreachBatch so it never overlaps a MERGE commit)
+# --------------------------------------------------------------------------- #
+def ts_ago_minutes(minutes: int) -> str:
+    return spark.sql(
+        f"SELECT date_format(current_timestamp() - INTERVAL {minutes} MINUTES, 'yyyy-MM-dd HH:mm:ss')"
+    ).first()[0]
+
+
+_last_orphan_cleanup: float | None = None
+
+
+def run_maintenance(batch_id: int) -> None:
+    global _last_orphan_cleanup
+
+    cat = ICEBERG_CATALOG
+    if COMPACT_EVERY > 0 and batch_id > 0 and batch_id % COMPACT_EVERY == 0:
+        logger.info("Maintenance: compacting data files (batch %s)", batch_id)
+        try:
+            spark.sql(
+                f"""
+                CALL {cat}.system.rewrite_data_files(
+                    table => '{PROC_TABLE}',
+                    options => map('min-input-files', '10', 'delete-file-threshold', '5')
+                )
+                """
+            )
+            spark.sql(f"CALL {cat}.system.rewrite_position_delete_files(table => '{PROC_TABLE}')")
+            logger.info("Maintenance: compaction complete (batch %s)", batch_id)
+        except Exception:
+            logger.exception("Compaction failed at batch %s; continuing stream", batch_id)
+
+        logger.info(
+            "Maintenance: expiring snapshots older than %s minutes (batch %s)",
+            SNAPSHOT_EXPIRE_MINUTES,
+            batch_id,
+        )
+        try:
+            spark.sql(
+                f"""
+                CALL {cat}.system.expire_snapshots(
+                    table => '{PROC_TABLE}',
+                    older_than => TIMESTAMP '{ts_ago_minutes(SNAPSHOT_EXPIRE_MINUTES)}',
+                    retain_last => {SNAPSHOT_RETAIN_LAST}
+                )
+                """
+            )
+            logger.info("Maintenance: snapshot expiry complete (batch %s)", batch_id)
+        except Exception:
+            logger.exception("Snapshot expiry failed at batch %s; continuing stream", batch_id)
+
+    now = time.monotonic()
+    if _last_orphan_cleanup is None:
+        _last_orphan_cleanup = now
+    elif now - _last_orphan_cleanup >= ORPHAN_CLEANUP_INTERVAL_SECONDS:
+        # Advance the timer before the attempt so failures do not retry on
+        # every micro-batch.
+        _last_orphan_cleanup = now
+        logger.info(
+            "Maintenance: removing orphan files older than %s minutes (batch %s)",
+            ORPHAN_OLDER_THAN_MINUTES,
+            batch_id,
+        )
+        try:
+            spark.sql(
+                f"""
+                CALL {cat}.system.remove_orphan_files(
+                    table => '{PROC_TABLE}',
+                    older_than => TIMESTAMP '{ts_ago_minutes(ORPHAN_OLDER_THAN_MINUTES)}'
+                )
+                """
+            )
+            logger.info("Maintenance: orphan cleanup complete (batch %s)", batch_id)
+        except Exception:
+            logger.exception("Orphan cleanup failed at batch %s; continuing stream", batch_id)
+
+
+def process_batch(batch_df, batch_id: int) -> None:
+    ingest_batch(batch_df, batch_id)
+    run_maintenance(batch_id)  # runs even when the batch was empty
+
+
+# --------------------------------------------------------------------------- #
+# Stream definition
+# --------------------------------------------------------------------------- #
+wait_for_kafka()
+ensure_target_table()
+
+raw_stream = (
+    spark.readStream.format("kafka")
+    .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)
+    .option("subscribe", KAFKA_TOPIC)
+    .option("startingOffsets", KAFKA_STARTING_OFFSETS)
+    .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
+    .option("failOnDataLoss", "false")
+    .load()
+)
+
+parsed_stream = (
+    raw_stream.select(
+        F.col("key").cast("string").alias("kafka_key"),
+        F.col("value").alias("raw_value"),
+        F.col("value").cast("string").alias("raw_payload"),
+        F.col("partition").cast("int").alias("kafka_partition"),
+        F.col("offset").cast("bigint").alias("kafka_offset"),
+        F.col("timestamp").alias("kafka_timestamp"),
+    )
+    .withColumn("payload", F.from_json(F.col("raw_payload"), EVENT_SCHEMA))
+    .select(
+        "kafka_key",
+        "raw_value",
+        "kafka_partition",
+        "kafka_offset",
+        "kafka_timestamp",
+        "raw_payload",
+        F.col("payload.event_id").alias("event_id"),
+        F.col("payload.producer_id").alias("producer_id"),
+        F.col("payload.sequence_number").alias("sequence_number"),
+        F.col("payload.event_type").alias("event_type"),
+        F.col("payload.customer_id").alias("customer_id"),
+        F.col("payload.product_id").alias("product_id"),
+        F.col("payload.product_category").alias("product_category"),
+        F.col("payload.quantity").alias("quantity"),
+        F.col("payload.unit_price").alias("unit_price"),
+        F.col("payload.total_amount").alias("total_amount"),
+        F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
+    )
+    .withColumn("event_date", F.to_date(F.col("event_ts")))
+    .withColumn("ingest_ts", F.current_timestamp())
+)
+
+query = (
+    parsed_stream.writeStream.outputMode("append")
+    .trigger(processingTime=TRIGGER_INTERVAL)
+    .option("checkpointLocation", CHECKPOINT_LOCATION)
+    .foreachBatch(process_batch)
+    .start()
+)
+
+logger.info(
+    "Started streaming query from topic '%s' into table '%s' with trigger '%s'",
+    KAFKA_TOPIC,
+    FULL_TABLE_NAME,
+    TRIGGER_INTERVAL,
+)
+
+query.awaitTermination()

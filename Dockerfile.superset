@@ -1,0 +1,7 @@
+FROM apache/superset@sha256:be6a6d4938aeb7888bd29cd4b84fa37c6d071c36ae19fef8b929024bf6d5ab8f
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
+COPY ./config/superset/docker-init.sh /app/docker/docker-init.sh
+USER superset
+

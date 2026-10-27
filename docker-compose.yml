@@ -1,0 +1,529 @@
+#x-superset-image: &superset-image apache/superset@sha256:be6a6d4938aeb7888bd29cd4b84fa37c6d071c36ae19fef8b929024bf6d5ab8f
+x-superset-image: &superset-image
+  build:
+    context: .
+    dockerfile: Dockerfile.superset
+  image: superset:v1
+
+x-superset-env: &superset-env
+  SUPERSET_CONFIG_PATH: /app/config/superset_config.py
+  SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?set SUPERSET_SECRET_KEY in .env}
+  DATABASE_DIALECT: postgresql
+  DATABASE_HOST: superset-db
+  DATABASE_PORT: "5432"
+  DATABASE_DB: ${SUPERSET_DB_NAME:-superset}
+  DATABASE_USER: ${SUPERSET_DB_USER:-superset}
+  DATABASE_PASSWORD: ${SUPERSET_DB_PASSWORD:?set SUPERSET_DB_PASSWORD in .env}
+  SUPERSET_LOAD_EXAMPLES: ${SUPERSET_LOAD_EXAMPLES:-no}
+  SUPERSET_LOG_LEVEL: ${SUPERSET_LOG_LEVEL:-info}
+  CYPRESS_CONFIG: "false"
+  ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:?set DEMO_ADMIN_PASSWORD in .env}
+  USER1_PASSWORD: ${DEMO_ALICE_PASSWORD:?set DEMO_ALICE_PASSWORD in .env}
+  USER2_PASSWORD: ${DEMO_BOB_PASSWORD:?set DEMO_BOB_PASSWORD in .env}
+  USER3_PASSWORD: ${DEMO_CAROL_PASSWORD:?set DEMO_CAROL_PASSWORD in .env}
+x-superset-volumes: &superset-volumes
+  - ./config/superset/docker-init.sh:/app/config/docker-init.sh:ro
+  - ./config/superset/superset_config.py:/app/config/superset_config.py:ro
+  - superset_home:/app/superset_home
+  - ./certs/rootCA.pem:/etc/superset/certs/rootCA.pem:ro
+x-spark-image: &spark-image
+  build:
+    context: .
+    dockerfile: Dockerfile.spark
+  image: custom_spark:v1
+
+services:
+  kafka:
+    image: apache/kafka:3.9.2@sha256:05b4616e0702ef2729327705d54ad6b50ea70b271c4b730fabd2320789fb7b02
+    container_name: kafka
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+    networks:
+      - streaming
+    healthcheck:
+      test: ["CMD", "nc", "-vz", "localhost", "9092"]
+      interval: 5s
+      timeout: 60s
+      retries: 60
+
+  spark-master:
+    <<: *spark-image
+    container_name: spark-master
+    environment:
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: 7077
+      SPARK_MASTER_WEBUI_PORT: 8080
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.master.Master
+    depends_on:
+      - nessie
+      - minio-init
+    ports:
+      - "7077:7077"
+      - "${SPARK_MASTER_UI_PORT:-8080}:8080"
+    networks:
+      - streaming
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8080" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+  spark-worker-1:
+    <<: *spark-image
+    container_name: spark-worker-1
+    environment:
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1G}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-1}
+      SPARK_WORKER_WEBUI_PORT: 8081
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
+    ports:
+      - "${SPARK_WORKER_1_UI_PORT:-8081}:8081"
+    networks:
+      - streaming
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  spark-worker-2:
+    <<: *spark-image
+    container_name: spark-worker-2
+    environment:
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1G}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-1}
+      SPARK_WORKER_WEBUI_PORT: 8082
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
+    ports:
+      - "${SPARK_WORKER_2_UI_PORT:-8082}:8082"
+    networks:
+      - streaming
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8082/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  python-producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: python-producer
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-events}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-3}
+      KAFKA_TOPIC_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR:-1}
+      PRODUCE_INTERVAL_SECONDS: ${PRODUCE_INTERVAL_SECONDS:-1}
+      PRODUCE_LIMIT: ${PRODUCE_LIMIT:-0}
+      PRODUCER_ID: ${PRODUCER_ID:-python-producer}
+      INVALID_EVENT_RATE: ${INVALID_EVENT_RATE:-0.1}
+      INVALID_EVENT_PATTERNS: ${INVALID_EVENT_PATTERNS:-all}
+      PRODUCER_RANDOM_SEED: ${PRODUCER_RANDOM_SEED:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    restart: unless-stopped
+    networks:
+      - streaming
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v3.10.0
+    container_name: redpanda-console
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BROKERS: kafka:9092
+    ports:
+      - "${REDPANDA_CONSOLE_PORT:-8085}:8080"
+    restart: unless-stopped
+    networks:
+      - streaming
+
+  spark-kafka-to-iceberg:
+    <<: *spark-image
+    container_name: spark-kafka-to-iceberg
+    depends_on:
+      - spark-master
+      - kafka
+      - nessie
+      - minio-init
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-events}
+      KAFKA_STARTING_OFFSETS: ${KAFKA_STARTING_OFFSETS:-earliest}
+      TRIGGER_INTERVAL: ${TRIGGER_INTERVAL:-30 seconds}
+      ICEBERG_CATALOG: ${NESSIE_CATALOG:-nessie}
+      ICEBERG_NAMESPACE: ${NESSIE_NAMESPACE:-streaming}
+      ICEBERG_TABLE: ${NESSIE_TABLE:-events}
+      NESSIE_REF: ${NESSIE_REF:-main}
+      S3_BUCKET: ${S3_BUCKET:-warehouse}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      CHECKPOINT_LOCATION: ${CHECKPOINT_LOCATION:-s3a://warehouse/_checkpoints/events}
+      MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-50000}
+      MERGE_TOLERANCE_DAYS: ${MERGE_TOLERANCE_DAYS:-1}
+      EVENT_TS_MAX_FUTURE_MINUTES: ${EVENT_TS_MAX_FUTURE_MINUTES:-5}
+      EVENT_TS_MAX_AGE_DAYS: ${EVENT_TS_MAX_AGE_DAYS:-30}
+      COMPACT_EVERY_N_BATCHES: ${COMPACT_EVERY_N_BATCHES:-10}
+      SNAPSHOT_EXPIRE_MINUTES: ${SNAPSHOT_EXPIRE_MINUTES:-30}
+      SNAPSHOT_RETAIN_LAST: ${SNAPSHOT_RETAIN_LAST:-2}
+      ORPHAN_CLEANUP_INTERVAL_SECONDS: ${ORPHAN_CLEANUP_INTERVAL_SECONDS:-7200}
+      ORPHAN_OLDER_THAN_MINUTES: ${ORPHAN_OLDER_THAN_MINUTES:-120}
+      OUTPUT_SHUFFLE_PARTITIONS: ${OUTPUT_SHUFFLE_PARTITIONS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    volumes:
+      - ./streaming:/opt/spark-apps/streaming
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --deploy-mode
+      - client
+      - --conf
+      - spark.driver.host=spark-kafka-to-iceberg
+      - --conf
+      - spark.driver.bindAddress=0.0.0.0
+      - /opt/spark-apps/streaming/kafka_to_iceberg.py
+    ports:
+      - "${SPARK_DRIVER_UI_PORT:-4040}:4040"
+    restart: unless-stopped
+    networks:
+      - streaming
+
+  postgres:
+    image: postgres:16
+    container_name: nessie-postgres
+    environment:
+      POSTGRES_DB: ${NESSIE_DB_NAME:-nessie}
+      POSTGRES_USER: ${NESSIE_DB_USER:-nessie}
+      POSTGRES_PASSWORD: ${NESSIE_DB_PASSWORD:?set NESSIE_DB_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nessie -d nessie"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - streaming
+
+  nessie:
+    image: ghcr.io/projectnessie/nessie:0.105.3
+    container_name: nessie_catalog
+    environment:
+      NESSIE_VERSION_STORE_TYPE: JDBC
+      QUARKUS_HTTP_PORT: 19120
+      QUARKUS_DATASOURCE_DB_KIND: postgresql
+      QUARKUS_DATASOURCE_USERNAME: ${NESSIE_DB_USER:-nessie}
+      QUARKUS_DATASOURCE_PASSWORD: ${NESSIE_DB_PASSWORD:?set NESSIE_DB_PASSWORD in .env}
+      QUARKUS_DATASOURCE_JDBC_URL: jdbc:postgresql://postgres:5432/${NESSIE_DB_NAME:-nessie}
+    ports:
+      - "${NESSIE_PORT:-19120}:19120"
+    networks:
+      - streaming
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:19120/api/v2/config || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+  minio:
+    image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - streaming
+    healthcheck:
+      test: mc ready local
+      interval: 5s
+      timeout: 60s
+      retries: 60
+
+
+  minio-init:
+    image: minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
+    container_name: minio-init
+    depends_on:
+      - minio
+    entrypoint: >-
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 '${MINIO_ROOT_USER:-minio}' '${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}'; do
+        sleep 2;
+      done;
+      mc mb 'local/${S3_BUCKET:-warehouse}' --ignore-existing;
+      exit 0;
+      "
+    networks:
+      - streaming
+
+
+  ranger-solr:
+    image: apache/ranger-solr:2.8.0
+    container_name: ranger-solr
+    hostname: ranger-solr.rangernw
+    networks:
+      - streaming
+    ports:
+      - "${RANGER_SOLR_PORT:-8983}:8983"
+    volumes:
+      - ranger_solr_data:/var/solr
+    command: >
+      solr-precreate ranger_audits /opt/solr/server/solr/configsets/ranger_audits/
+    restart: on-failure
+
+  ranger-db:
+    image: apache/ranger-db:2.8.0
+    container_name: ranger-db
+    hostname: ranger-db.rangernw
+    networks:
+      - streaming
+    environment:
+      POSTGRES_PASSWORD: ${RANGER_DB_ROOT_PASSWORD:?set RANGER_DB_ROOT_PASSWORD in .env}
+      RANGER_DB_USER: ${RANGER_DB_USER:-rangeradmin}
+      RANGER_DB_PASSWORD: ${RANGER_DB_PASSWORD:?set RANGER_DB_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "su -c \"pg_isready -q\" postgres"]
+      interval: 10s
+      timeout: 2s
+      retries: 5
+    volumes:
+      - ranger_db_data:/var/lib/postgresql/data
+
+  ranger-admin:
+    build:
+      context: .
+      dockerfile: Dockerfile.ranger
+    image: ranger-admin:v1
+    container_name: ranger-admin
+    hostname: ranger-admin.rangernw
+    networks:
+      - streaming
+    ports:
+      - "${RANGER_PORT:-6182}:6182"
+    volumes:
+      - ./config/ranger/ranger-admin-site.xml:/opt/ranger/ranger-2.8.0-admin/ews/webapp/WEB-INF/classes/conf.dist/ranger-admin-site.xml
+      - ./config/ranger/ranger-admin-default-site.xml:/opt/ranger/ranger-2.8.0-admin/ews/webapp/WEB-INF/classes/conf.dist/ranger-admin-default-site.xml
+  #    - ./certs:/etc/ranger/admin/conf/certs
+      - ./certs/rootCA.pem:/etc/ranger/admin/conf/certs/rootCA.pem:ro
+      - ./certs/truststore.jks:/etc/ranger/admin/conf/certs/truststore.jks:ro
+      - ./certs/ranger-admin-keystore.jks:/etc/ranger/admin/conf/certs/ranger-admin-keystore.jks:ro
+      - ./config/ranger/logback.xml:/opt/ranger/ranger-2.8.0-admin/ews/webapp/WEB-INF/classes/conf.dist/logback.xml
+      - ./config/ranger/ranger-init.sh:/opt/ranger-init.sh:ro
+      - ./config/ranger/ranger-entrypoint.sh:/opt/ranger-entrypoint.sh:ro
+    environment:
+      POSTGRES_PASSWORD: ${RANGER_DB_ROOT_PASSWORD:?set RANGER_DB_ROOT_PASSWORD in .env}
+      RANGER_DB_USER: ${RANGER_DB_USER:-rangeradmin}
+      RANGER_DB_PASSWORD: ${RANGER_DB_PASSWORD:?set RANGER_DB_PASSWORD in .env}
+      RANGER_URL: https://localhost:6182
+      RANGER_ADMIN_USER: ${RANGER_ADMIN_USER:-admin}
+      RANGER_ADMIN_PASS: ${RANGER_ADMIN_PASSWORD:?set RANGER_ADMIN_PASSWORD in .env}
+      ALICE_PASS: ${DEMO_ALICE_PASSWORD:?set DEMO_ALICE_PASSWORD in .env}
+      BOB_PASS: ${DEMO_BOB_PASSWORD:?set DEMO_BOB_PASSWORD in .env}
+      CAROL_PASS: ${DEMO_CAROL_PASSWORD:?set DEMO_CAROL_PASSWORD in .env}
+      TRINO_USER: admin
+      TRINO_PASS: ${DEMO_ADMIN_PASSWORD:?set DEMO_ADMIN_PASSWORD in .env}
+      TRINO_TRUSTSTORE_PASS: ${CERT_TRUSTSTORE_PASSWORD:?set CERT_TRUSTSTORE_PASSWORD in .env}
+    depends_on:
+      ranger-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fks https://localhost:6182/login.jsp"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    entrypoint: ["/opt/ranger-entrypoint.sh", "/home/ranger/scripts/ranger.sh"]
+
+
+  trino-init:
+    image: httpd:2.4-alpine
+    container_name: trino-init
+    volumes:
+      - trino_security:/security
+    entrypoint: >-
+      /bin/sh -c "
+      htpasswd -cbB -C 10 /security/password.db admin '${DEMO_ADMIN_PASSWORD:?set DEMO_ADMIN_PASSWORD in .env}' &&
+      htpasswd -bB -C 10 /security/password.db alice '${DEMO_ALICE_PASSWORD:?set DEMO_ALICE_PASSWORD in .env}' &&
+      htpasswd -bB -C 10 /security/password.db bob '${DEMO_BOB_PASSWORD:?set DEMO_BOB_PASSWORD in .env}' &&
+      htpasswd -bB -C 10 /security/password.db carol '${DEMO_CAROL_PASSWORD:?set DEMO_CAROL_PASSWORD in .env}' &&
+      echo 'password.db generated for admin, alice, bob, carol';
+      "
+    networks:
+      - streaming
+  trino:
+    image: trino:v1
+    build:
+      context: .
+      dockerfile: Dockerfile.trino
+    container_name: trino_engine
+    hostname: trino
+    ports:
+      - "${TRINO_PORT:-8443}:8443"   # HTTPS port
+    volumes:
+      # 1. Mount Trino's own certificates
+      - ./config/trino/ranger-policymgr-ssl.xml:/etc/trino/ranger-policymgr-ssl.xml
+      - ./config/trino/ranger-trino-audit.xml:/etc/trino/ranger-trino-audit.xml
+      - ./config/trino/ranger-trino-security.xml:/etc/trino/ranger-trino-security.xml
+      - ./config/trino/node.properties:/etc/trino/node.properties
+      - ./config/trino/jvm.config:/etc/trino/jvm.config
+      - ./config/trino/catalog/nessie.properties:/etc/trino/catalog/nessie.properties:ro
+      # 2. Mount the truststore (so Trino trusts Ranger Admin)
+      - ./certs/trino-keystore.jks:/etc/trino/trino-keystore.jks:ro
+      - ./certs/truststore.jks:/etc/trino/truststore.jks:ro
+      - ./certs/ranger-trino-cred.jceks:/etc/trino/ranger-trino-cred.jceks:ro
+      # 3. Mount Ranger plugin configuration files
+      - ./config/trino/access-control.properties:/etc/trino/access-control.properties
+      - ./config/trino/config.properties:/etc/trino/config.properties
+      - ./config/trino/password-authenticator.properties:/etc/trino/password-authenticator.properties
+      - trino_security:/etc/trino/security
+    environment:
+      - TRINO_HTTPS_ENABLED=true
+      - TRINO_HTTPS_PORT=8443
+      - TRINO_HTTPS_KEYSTORE_PATH=/etc/trino/trino-keystore.jks
+      - TRINO_HTTPS_KEYSTORE_KEY=${CERT_KEYSTORE_PASSWORD:?set CERT_KEYSTORE_PASSWORD in .env}
+      - HADOOP_CREDSTORE_PASSWORD=${CERT_KEYSTORE_PASSWORD:?set CERT_KEYSTORE_PASSWORD in .env}
+      - CERT_KEYSTORE_PASSWORD=${CERT_KEYSTORE_PASSWORD:?set CERT_KEYSTORE_PASSWORD in .env}
+      - CERT_TRUSTSTORE_PASSWORD=${CERT_TRUSTSTORE_PASSWORD:?set CERT_TRUSTSTORE_PASSWORD in .env}
+      - TRINO_INTERNAL_SHARED_SECRET=${TRINO_INTERNAL_SHARED_SECRET:?set TRINO_INTERNAL_SHARED_SECRET in .env}
+      - TRINO_RANGER_SERVICE=${TRINO_RANGER_SERVICE:-dev_trino}
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minio}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      - S3_BUCKET=${S3_BUCKET:-warehouse}
+      - S3_REGION=${S3_REGION:-us-east-1}
+      - S3_ENDPOINT=${S3_ENDPOINT:-http://minio:9000}
+      - NESSIE_REF=${NESSIE_REF:-main}
+    networks:
+      - streaming
+    depends_on:
+      ranger-admin:
+        condition: service_healthy
+      trino-init:
+        condition: service_completed_successfully
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fks https://localhost:8443/v1/info"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+  
+      
+  superset-db:
+    container_name: superset_db
+    image: postgres:17
+    restart: on-failure
+    environment:
+      POSTGRES_DB: ${SUPERSET_DB_NAME:-superset}
+      POSTGRES_USER: ${SUPERSET_DB_USER:-superset}
+      POSTGRES_PASSWORD: ${SUPERSET_DB_PASSWORD:?set SUPERSET_DB_PASSWORD in .env}
+    command: postgres -c max_connections=200
+    volumes:
+      - superset_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - streaming
+
+  superset-init:
+    <<: *superset-image
+    command: ["/app/docker/docker-init.sh"]
+    environment: *superset-env
+    volumes: *superset-volumes
+    depends_on:
+      superset-db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+    networks:
+      - streaming
+
+  superset:
+    container_name: superset-BI
+    <<: *superset-image
+    command: ["/app/docker/docker-bootstrap.sh", "app-gunicorn"]
+    restart: on-failure
+    environment: *superset-env
+    volumes: *superset-volumes
+    ports:
+      - "${SUPERSET_PORT:-8088}:8088"   
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8088/health')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - streaming
+volumes:
+  ranger_solr_data:
+  minio_data:
+  postgres_data:
+  ranger_db_data:
+  trino_security:
+  superset_db:
+  superset_home:
+
+networks:
+  streaming:
+    driver: bridge

@@ -1,0 +1,63 @@
+<?xml-stylesheet type="text/xsl" href="configuration.xsl"?>
+<configuration xmlns:xi="http://www.w3.org/2001/XInclude">
+  <property>
+    <name>xasecure.audit.is.enabled</name>
+    <value>true</value>
+    <description>Boolean flag to specify if the plugin should generate access audit logs. Default: true</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.solr.is.enabled</name>
+    <value>true</value>
+    <description>Boolean flag to specify if audit logs should be stored in Solr. Default: false</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.solr.solr_url</name>
+    <value>http://ranger-solr:8983/solr/ranger_audits</value>
+    <description>Full URL of the Solr core where the plugin sends access audits</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.destination.elasticsearch</name>
+    <value>disabled</value>
+    <description>Is es audit enabled? Allowed values to enable: enable, enabled, true</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.destination.elasticsearch.urls</name>
+    <value>host1,host2</value>
+    <description>Comma (,) separated list of es hosts.</description>
+  </property>
+  
+  <property>
+    <name>xasecure.audit.destination.elasticsearch.index</name>
+    <value>ranger_audits_write</value>
+    <description>The index to write audits to. Default: ranger_audits</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.destination.elasticsearch.port</name>
+    <value>9200</value>
+    <description>The port for es. Default: 9200</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.destination.elasticsearch.protocol</name>
+    <value>http</value>
+    <description>The http protocol to use during communication. Default: http</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.destination.elasticsearch.user</name>
+    <value>write_user</value>
+    <description>The username to authenticate towards es.</description>
+  </property>
+
+  <property>
+    <name>xasecure.audit.destination.elasticsearch.password</name>
+    <value>changeme</value>
+    <description>The password to authenticate towards es.</description>
+  </property>
+
+</configuration>
