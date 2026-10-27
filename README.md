@@ -186,22 +186,25 @@ is not tracked across batches.
 
 ### 4. Spark Structured Streaming
 
-`streaming/kafka_to_iceberg.py` is the bronze ingestion job. It reads the Kafka
-topic with `readStream`, parses JSON, and writes Iceberg tables through
-`foreachBatch`.
+`streaming/kafka_to_iceberg.py` reads the Kafka topic with `readStream`, writes
+the raw records to the bronze table, validates and parses them, then writes the
+validated state and dead-letter tables through `foreachBatch`.
 
 The path of one micro-batch:
 
 1. Read up to `MAX_OFFSETS_PER_TRIGGER` records.
-2. Parse the value with a fixed schema (`EVENT_SCHEMA`).
-3. Validate the raw payload and Kafka key against the event contract.
-4. Dead-letter invalid records and duplicate `event_id`s within the batch.
-5. Deduplicate valid records by `event_id`, preferring the newest `event_ts`
+2. Write every raw Kafka record to `events_raw`, keyed by
+   `(kafka_topic, kafka_partition, kafka_offset)`.
+3. Parse the value with a fixed schema (`EVENT_SCHEMA`).
+4. Validate the raw payload and Kafka key against the event contract.
+5. Dead-letter invalid records and duplicate `event_id`s within the batch.
+6. Deduplicate valid records by `event_id`, preferring the newest `event_ts`
    and then the newest Kafka coordinates.
-6. `MERGE INTO` the Iceberg table, limited to an `event_ts` date range of
-   `MERGE_TOLERANCE_DAYS` around the batch.
-7. Write rejected records to the dead-letter table `events_rejected`.
-8. Occasionally compact data files and expire old snapshots.
+7. `MERGE INTO` the validated Iceberg table, limited to an `event_ts` date
+   range of `MERGE_TOLERANCE_DAYS` around the batch.
+8. Write rejected records to the dead-letter table `events_rejected`.
+9. Occasionally compact data files, expire old snapshots, and remove orphan
+   files for all three tables.
 
 The event contract is:
 
@@ -244,19 +247,23 @@ Tables created by the job:
 
 | Table | Purpose |
 |---|---|
+| `nessie.streaming.events_raw` | Raw Kafka records, partitioned by `days(ingest_ts)` |
 | `nessie.streaming.events` | Valid events, partitioned by `days(event_ts)` |
 | `nessie.streaming.events_rejected` | Dead-letter records, partitioned by `days(rejected_ts)` |
 
 Key behavior:
 
 - trigger every `TRIGGER_INTERVAL` (`30 seconds` by default)
-- Iceberg format version 2 with Merge-on-Read
+- raw Kafka values are stored as binary so invalid UTF-8 is preserved
+- bronze writes are idempotent per `(kafka_topic, kafka_partition, kafka_offset)`
+- Iceberg format version 2 with Merge-on-Read for validated events
 - deterministic per-batch dedupe on `event_id`
 - rejected records deduplicated by `(kafka_partition, kafka_offset)`
 - checkpoint under `s3a://warehouse/_checkpoints/events`
-- compaction every 10 micro-batches, followed by snapshot expiry of snapshots
-  older than 30 minutes (keeping the last 2 snapshots)
-- orphan-file cleanup every 2 hours, deleting orphans older than 2 hours
+- compaction every 10 micro-batches for all three tables, followed by snapshot
+  expiry of snapshots older than 30 minutes (keeping the last 2 snapshots)
+- orphan-file cleanup every 2 hours for all three tables, deleting orphans
+  older than 2 hours
 - `gc.enabled=true` on the Iceberg tables. Nessie sets this to `false` by
   default because its own GC tool understands Nessie history. This demo does
   not rely on old Nessie history and opts in to Iceberg's expire/orphan
@@ -275,12 +282,24 @@ Query it from Spark SQL:
 ```bash
 docker compose exec -T spark-master /opt/spark/bin/spark-sql \
   -e "SELECT COUNT(*) FROM nessie.streaming.events;"
+
+docker compose exec -T spark-master /opt/spark/bin/spark-sql \
+  -e "SELECT COUNT(*) FROM nessie.streaming.events_raw;"
 ```
 
 Run the payload contract tests on the host:
 
 ```bash
 python3 streaming/test_payload_validation.py
+```
+
+Verify Iceberg write/audit/publish behavior against Nessie before using it for
+gold. The check creates and drops a throwaway table:
+
+```bash
+docker compose exec -T spark-kafka-to-iceberg \
+  /opt/spark/bin/spark-submit --master 'local[2]' \
+  /opt/spark-apps/streaming/wap_compat_check.py
 ```
 
 ### 5. Storage: MinIO, Nessie and Iceberg
@@ -527,7 +546,7 @@ docker compose logs ranger-admin | grep ranger-init
 |---|---|
 | Kafka | `KAFKA_TOPIC`, `KAFKA_TOPIC_PARTITIONS`, `KAFKA_TOPIC_REPLICATION_FACTOR` |
 | MinIO / S3 | `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION` |
-| Nessie | `NESSIE_DB_*`, `NESSIE_REF`, `NESSIE_CATALOG`, `NESSIE_NAMESPACE`, `NESSIE_TABLE` |
+| Nessie | `NESSIE_DB_*`, `NESSIE_REF`, `NESSIE_CATALOG`, `NESSIE_NAMESPACE`, `NESSIE_TABLE`, `ICEBERG_RAW_TABLE` |
 | Producer | `PRODUCE_INTERVAL_SECONDS`, `PRODUCE_LIMIT`, `INVALID_EVENT_RATE`, `INVALID_EVENT_PATTERNS`, `PRODUCER_RANDOM_SEED` |
 | Spark | `TRIGGER_INTERVAL`, `MAX_OFFSETS_PER_TRIGGER`, `MERGE_TOLERANCE_DAYS`, `EVENT_TS_MAX_FUTURE_MINUTES`, `EVENT_TS_MAX_AGE_DAYS`, `OUTPUT_SHUFFLE_PARTITIONS`, `CHECKPOINT_LOCATION` |
 | Iceberg maintenance | `COMPACT_EVERY_N_BATCHES`, `SNAPSHOT_EXPIRE_MINUTES`, `SNAPSHOT_RETAIN_LAST`, `ORPHAN_CLEANUP_INTERVAL_SECONDS`, `ORPHAN_OLDER_THAN_MINUTES` |
@@ -666,8 +685,11 @@ This is a local development stack. Never expose it to an untrusted network.
 - There are unit tests for payload validation, but no CI yet.
 - Ranger's static XML prevents the database password from being fully managed
   through `.env`.
-- The pipeline writes bronze data only. Silver and gold models and dashboards
-  are the next functional step.
+- The pipeline writes raw bronze and validated events. Gold models and
+  dashboards are the next functional step.
+- `events_raw` starts at deployment time. It does not contain Kafka history
+  that was consumed before the raw table existed unless the checkpoint is reset
+  and the topic is replayed.
 - The Spark catalog is registered as `nessie` in `spark-defaults.conf`.
   `ICEBERG_CATALOG`/`NESSIE_CATALOG` change the table-name prefix but do not
   register a differently named catalog.

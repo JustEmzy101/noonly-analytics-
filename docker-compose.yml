@@ -197,6 +197,7 @@ services:
       ICEBERG_CATALOG: ${NESSIE_CATALOG:-nessie}
       ICEBERG_NAMESPACE: ${NESSIE_NAMESPACE:-streaming}
       ICEBERG_TABLE: ${NESSIE_TABLE:-events}
+      ICEBERG_RAW_TABLE: ${ICEBERG_RAW_TABLE:-events_raw}
       NESSIE_REF: ${NESSIE_REF:-main}
       S3_BUCKET: ${S3_BUCKET:-warehouse}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}

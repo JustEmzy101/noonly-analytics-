@@ -28,6 +28,7 @@ TRIGGER_INTERVAL = os.getenv("TRIGGER_INTERVAL", "30 seconds")
 ICEBERG_CATALOG = os.getenv("ICEBERG_CATALOG", "nessie")
 ICEBERG_NAMESPACE = os.getenv("ICEBERG_NAMESPACE", "streaming")
 ICEBERG_TABLE = os.getenv("ICEBERG_TABLE", "events")
+ICEBERG_RAW_TABLE = os.getenv("ICEBERG_RAW_TABLE", "events_raw")
 NESSIE_REF = os.getenv("NESSIE_REF", "main")
 S3_BUCKET = os.getenv("S3_BUCKET", "warehouse")
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://minio:9000")
@@ -49,8 +50,16 @@ ORPHAN_CLEANUP_INTERVAL_SECONDS = int(os.getenv("ORPHAN_CLEANUP_INTERVAL_SECONDS
 ORPHAN_OLDER_THAN_MINUTES = int(os.getenv("ORPHAN_OLDER_THAN_MINUTES", "120"))
 
 FULL_TABLE_NAME = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"
+FULL_RAW_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_RAW_TABLE}"
 REJECTED_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.events_rejected"
 PROC_TABLE = f"{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"  # for CALL procedures
+PROC_RAW_TABLE = f"{ICEBERG_NAMESPACE}.{ICEBERG_RAW_TABLE}"
+PROC_REJECTED_TABLE = f"{ICEBERG_NAMESPACE}.events_rejected"
+MAINTENANCE_TABLES = (
+    (PROC_TABLE, True),
+    (PROC_RAW_TABLE, False),
+    (PROC_REJECTED_TABLE, False),
+)
 
 EVENT_SCHEMA = T.StructType(
     [
@@ -183,6 +192,28 @@ def ensure_target_table() -> None:
     )
     spark.sql(
         f"""
+        CREATE TABLE IF NOT EXISTS {FULL_RAW_TABLE} (
+            kafka_topic     STRING,
+            kafka_key       STRING,
+            kafka_partition INT,
+            kafka_offset    BIGINT,
+            kafka_timestamp TIMESTAMP,
+            raw_value       BINARY,
+            ingest_ts       TIMESTAMP,
+            batch_id        BIGINT
+        )
+        USING iceberg
+        PARTITIONED BY (days(ingest_ts))
+        TBLPROPERTIES (
+            'format-version'='2',
+            'gc.enabled'='true',
+            'write.parquet.compression-codec'='zstd',
+            'write.distribution-mode'='hash'
+        )
+        """
+    )
+    spark.sql(
+        f"""
         CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
             reject_reason   STRING,
             kafka_key       STRING,
@@ -205,7 +236,7 @@ def ensure_target_table() -> None:
     # Nessie sets gc.enabled=false as a catalog default. This demo does not
     # rely on old Nessie history and needs Iceberg's expire/orphan procedures,
     # so opt in explicitly on existing tables as well as newly created ones.
-    for table_name in (FULL_TABLE_NAME, REJECTED_TABLE):
+    for table_name in (FULL_TABLE_NAME, FULL_RAW_TABLE, REJECTED_TABLE):
         row = spark.sql(f"SHOW TBLPROPERTIES {table_name} ('gc.enabled')").first()
         if row is None or row["value"] != "true":
             spark.sql(
@@ -216,6 +247,42 @@ def ensure_target_table() -> None:
 # --------------------------------------------------------------------------- #
 # Batch processing
 # --------------------------------------------------------------------------- #
+def write_bronze(batch_df, batch_id: int) -> None:
+    """Persist every Kafka record before validation, keyed by Kafka coordinates."""
+    out = batch_df.select(
+        "kafka_topic",
+        "kafka_key",
+        "kafka_partition",
+        "kafka_offset",
+        "kafka_timestamp",
+        "raw_value",
+        "ingest_ts",
+        F.lit(batch_id).cast("bigint").alias("batch_id"),
+    )
+
+    n = out.count()
+    if n == 0:
+        return
+    logger.info("Batch %s: writing %s raw records to bronze", batch_id, n)
+
+    session = out.sparkSession
+    view = f"bronze_batch_{batch_id}"
+    out.createOrReplaceTempView(view)
+    try:
+        session.sql(
+            f"""
+            MERGE INTO {FULL_RAW_TABLE} AS t
+            USING {view} AS s
+            ON  t.kafka_topic     = s.kafka_topic
+            AND t.kafka_partition = s.kafka_partition
+            AND t.kafka_offset    = s.kafka_offset
+            WHEN NOT MATCHED THEN INSERT *
+            """
+        )
+    finally:
+        session.catalog.dropTempView(view)
+
+
 def write_rejected(rejected_df, batch_id: int) -> None:
     """Idempotent write to the dead-letter table (dedupe on Kafka coordinates)."""
     out = rejected_df.select(
@@ -258,6 +325,8 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         if not batch_df.head(1):
             logger.info("Batch %s is empty, skipping", batch_id)
             return
+
+        write_bronze(batch_df, batch_id)
 
         now_epoch = int(time.time())
         classified = batch_df.withColumn(
@@ -362,39 +431,65 @@ def run_maintenance(batch_id: int) -> None:
 
     cat = ICEBERG_CATALOG
     if COMPACT_EVERY > 0 and batch_id > 0 and batch_id % COMPACT_EVERY == 0:
-        logger.info("Maintenance: compacting data files (batch %s)", batch_id)
-        try:
-            spark.sql(
-                f"""
-                CALL {cat}.system.rewrite_data_files(
-                    table => '{PROC_TABLE}',
-                    options => map('min-input-files', '10', 'delete-file-threshold', '5')
-                )
-                """
+        for table_name, rewrite_position_deletes in MAINTENANCE_TABLES:
+            logger.info(
+                "Maintenance: compacting data files in %s (batch %s)",
+                table_name,
+                batch_id,
             )
-            spark.sql(f"CALL {cat}.system.rewrite_position_delete_files(table => '{PROC_TABLE}')")
-            logger.info("Maintenance: compaction complete (batch %s)", batch_id)
-        except Exception:
-            logger.exception("Compaction failed at batch %s; continuing stream", batch_id)
+            try:
+                spark.sql(
+                    f"""
+                    CALL {cat}.system.rewrite_data_files(
+                        table => '{table_name}',
+                        options => map('min-input-files', '10', 'delete-file-threshold', '5')
+                    )
+                    """
+                )
+                if rewrite_position_deletes:
+                    spark.sql(
+                        f"CALL {cat}.system.rewrite_position_delete_files(table => '{table_name}')"
+                    )
+                logger.info(
+                    "Maintenance: compaction complete for %s (batch %s)",
+                    table_name,
+                    batch_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Compaction failed for %s at batch %s; continuing stream",
+                    table_name,
+                    batch_id,
+                )
 
-        logger.info(
-            "Maintenance: expiring snapshots older than %s minutes (batch %s)",
-            SNAPSHOT_EXPIRE_MINUTES,
-            batch_id,
-        )
-        try:
-            spark.sql(
-                f"""
-                CALL {cat}.system.expire_snapshots(
-                    table => '{PROC_TABLE}',
-                    older_than => TIMESTAMP '{ts_ago_minutes(SNAPSHOT_EXPIRE_MINUTES)}',
-                    retain_last => {SNAPSHOT_RETAIN_LAST}
-                )
-                """
+        for table_name, _ in MAINTENANCE_TABLES:
+            logger.info(
+                "Maintenance: expiring snapshots older than %s minutes in %s (batch %s)",
+                SNAPSHOT_EXPIRE_MINUTES,
+                table_name,
+                batch_id,
             )
-            logger.info("Maintenance: snapshot expiry complete (batch %s)", batch_id)
-        except Exception:
-            logger.exception("Snapshot expiry failed at batch %s; continuing stream", batch_id)
+            try:
+                spark.sql(
+                    f"""
+                    CALL {cat}.system.expire_snapshots(
+                        table => '{table_name}',
+                        older_than => TIMESTAMP '{ts_ago_minutes(SNAPSHOT_EXPIRE_MINUTES)}',
+                        retain_last => {SNAPSHOT_RETAIN_LAST}
+                    )
+                    """
+                )
+                logger.info(
+                    "Maintenance: snapshot expiry complete for %s (batch %s)",
+                    table_name,
+                    batch_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Snapshot expiry failed for %s at batch %s; continuing stream",
+                    table_name,
+                    batch_id,
+                )
 
     now = time.monotonic()
     if _last_orphan_cleanup is None:
@@ -403,23 +498,33 @@ def run_maintenance(batch_id: int) -> None:
         # Advance the timer before the attempt so failures do not retry on
         # every micro-batch.
         _last_orphan_cleanup = now
-        logger.info(
-            "Maintenance: removing orphan files older than %s minutes (batch %s)",
-            ORPHAN_OLDER_THAN_MINUTES,
-            batch_id,
-        )
-        try:
-            spark.sql(
-                f"""
-                CALL {cat}.system.remove_orphan_files(
-                    table => '{PROC_TABLE}',
-                    older_than => TIMESTAMP '{ts_ago_minutes(ORPHAN_OLDER_THAN_MINUTES)}'
-                )
-                """
+        for table_name, _ in MAINTENANCE_TABLES:
+            logger.info(
+                "Maintenance: removing orphan files older than %s minutes in %s (batch %s)",
+                ORPHAN_OLDER_THAN_MINUTES,
+                table_name,
+                batch_id,
             )
-            logger.info("Maintenance: orphan cleanup complete (batch %s)", batch_id)
-        except Exception:
-            logger.exception("Orphan cleanup failed at batch %s; continuing stream", batch_id)
+            try:
+                spark.sql(
+                    f"""
+                    CALL {cat}.system.remove_orphan_files(
+                        table => '{table_name}',
+                        older_than => TIMESTAMP '{ts_ago_minutes(ORPHAN_OLDER_THAN_MINUTES)}'
+                    )
+                    """
+                )
+                logger.info(
+                    "Maintenance: orphan cleanup complete for %s (batch %s)",
+                    table_name,
+                    batch_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Orphan cleanup failed for %s at batch %s; continuing stream",
+                    table_name,
+                    batch_id,
+                )
 
 
 def process_batch(batch_df, batch_id: int) -> None:
@@ -445,6 +550,7 @@ raw_stream = (
 
 parsed_stream = (
     raw_stream.select(
+        F.col("topic").alias("kafka_topic"),
         F.col("key").cast("string").alias("kafka_key"),
         F.col("value").alias("raw_value"),
         F.col("value").cast("string").alias("raw_payload"),
@@ -454,6 +560,7 @@ parsed_stream = (
     )
     .withColumn("payload", F.from_json(F.col("raw_payload"), EVENT_SCHEMA))
     .select(
+        "kafka_topic",
         "kafka_key",
         "raw_value",
         "kafka_partition",
@@ -485,8 +592,9 @@ query = (
 )
 
 logger.info(
-    "Started streaming query from topic '%s' into table '%s' with trigger '%s'",
+    "Started streaming query from topic '%s' into bronze '%s' and silver '%s' with trigger '%s'",
     KAFKA_TOPIC,
+    FULL_RAW_TABLE,
     FULL_TABLE_NAME,
     TRIGGER_INTERVAL,
 )
