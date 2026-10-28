@@ -2,12 +2,11 @@ import logging
 import os
 import socket
 import time
-
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
-
 from payload_validation import classify_payload
+# python UDF adds has it's issue so it should be implemented as JAVA to avoid switching Java to Python and vice versa but it can work on low-load
 
 
 logging.basicConfig(
@@ -111,7 +110,7 @@ def wait_for_kafka() -> None:
 
 spark = (
     SparkSession.builder.appName(APP_NAME)
-    .config("spark.sql.session.timeZone", "Africa/Cairo")
+    .config("spark.sql.session.timeZone", "UTC") # Using UTC timezone since Egypt switches between timezones in summer from GMT+2 to GMT+3
     .config("spark.sql.shuffle.partitions", OUTPUT_SHUFFLE_PARTITIONS)
     .config("spark.sql.catalog.nessie.warehouse", f"s3://{S3_BUCKET}/")
     .config("spark.sql.catalog.nessie.ref", NESSIE_REF)
@@ -258,17 +257,19 @@ def write_bronze(batch_df, batch_id: int) -> None:
         "raw_value",
         "ingest_ts",
         F.lit(batch_id).cast("bigint").alias("batch_id"),
-    )
-
-    n = out.count()
-    if n == 0:
-        return
-    logger.info("Batch %s: writing %s raw records to bronze", batch_id, n)
+    ).persist()
 
     session = out.sparkSession
     view = f"bronze_batch_{batch_id}"
-    out.createOrReplaceTempView(view)
+    
     try:
+        # 2. Corrected session.head(1) to out.head(1)
+        if not out.head(1):
+            logger.info("Batch %s is empty, skipping", batch_id)
+            return
+        view_created = False
+        out.createOrReplaceTempView(view)
+        view_created=True
         session.sql(
             f"""
             MERGE INTO {FULL_RAW_TABLE} AS t
@@ -279,9 +280,13 @@ def write_bronze(batch_df, batch_id: int) -> None:
             WHEN NOT MATCHED THEN INSERT *
             """
         )
+    except Exception as e:
+        logger.error("Failed to merge batch %s: %s", batch_id, str(e))
+        raise e
     finally:
-        session.catalog.dropTempView(view)
-
+        if view_created:
+            session.catalog.dropTempView(view)
+            out.unpersist()
 
 def write_rejected(rejected_df, batch_id: int) -> None:
     """Idempotent write to the dead-letter table (dedupe on Kafka coordinates)."""
@@ -328,7 +333,7 @@ def ingest_batch(batch_df, batch_id: int) -> None:
 
         write_bronze(batch_df, batch_id)
 
-        now_epoch = int(time.time())
+        now_epoch = int(time.time()) # register the time of rejection 
         classified = batch_df.withColumn(
             "reject_reason",
             F.coalesce(
@@ -354,60 +359,58 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 "duplicate_event_id",
             ).otherwise(F.col("reject_reason")),
         )
-
         write_rejected(classified.filter("reject_reason IS NOT NULL"), batch_id)
 
-        valid = classified.filter("reject_reason IS NULL")
+        valid = classified.filter("reject_reason IS NULL").filter(F.col("event_id").isNotNull())
 
-        # Deterministic dedupe: newest event_ts wins, Kafka fields break ties
         w = Window.partitionBy("event_id").orderBy(
-            F.col("event_ts").desc(),
-            F.col("kafka_timestamp").desc(),
-            F.col("kafka_partition").desc(),
-            F.col("kafka_offset").desc(),
-        )
+                F.col("event_ts").desc(),
+                F.col("kafka_timestamp").desc(),
+                F.col("kafka_partition").desc(),
+                F.col("kafka_offset").desc(),
+                )
         incoming = (
             valid.withColumn("_rn", F.row_number().over(w))
             .filter("_rn = 1")
             .select(*TARGET_COLUMNS)
-        )
+                )
 
         # Min/max bounds on event_ts so the MERGE only touches nearby partitions
-        fmt = "yyyy-MM-dd HH:mm:ss"
         tol = MERGE_TOLERANCE_DAYS
-        bounds = incoming.agg(
-            F.date_format(
-                F.date_trunc("day", F.min("event_ts")) - F.expr(f"INTERVAL {tol} DAYS"),
-                fmt,
-            ).alias("lo"),
-            F.date_format(
-                F.date_trunc("day", F.max("event_ts")) + F.expr(f"INTERVAL {tol + 1} DAYS"),
-                fmt,
-            ).alias("hi"),
-        ).first()
-
-        if bounds["lo"] is None:
+        ###################################################################################
+        ### Here I use a rolling window of 3 Days for any late arriving data and merging, keep in mind that it's already
+        ### deduplicated above, so that's a 1 day ahead (mistyped) or 1 day behind (very late arriving)
+        ###################################################################################
+        bounds_row = (
+            incoming.agg(
+                (F.date_trunc("day", F.min("event_ts")) - F.expr(f"INTERVAL {tol} DAYS")).alias("lo"),
+                (F.date_trunc("day", F.max("event_ts")) + F.expr(f"INTERVAL {tol + 1} DAYS")).alias("hi"),
+            )
+            .first()
+        )
+        
+        if bounds_row is None or bounds_row["lo"] is None or bounds_row["hi"] is None:
             logger.info("Batch %s: no valid rows after filtering", batch_id)
             return
-
+        
+        lo_val = bounds_row["lo"]
+        hi_val = bounds_row["hi"]
+        
         view = f"incoming_events_batch_{batch_id}"
         incoming.createOrReplaceTempView(view)
         try:
-            logger.info(
-                "Merging batch %s into %s (event_ts in [%s, %s))",
-                batch_id, FULL_TABLE_NAME, bounds["lo"], bounds["hi"],
-            )
             session.sql(
                 f"""
                 MERGE INTO {FULL_TABLE_NAME} AS target
                 USING {view} AS source
-                ON  target.event_ts >= TIMESTAMP '{bounds["lo"]}'
-                AND target.event_ts <  TIMESTAMP '{bounds["hi"]}'
-                AND target.event_id = source.event_id
+                ON  target.event_id = source.event_id
+                AND target.event_ts >= ?
+                AND target.event_ts <  ?
                 WHEN MATCHED AND source.event_ts >= target.event_ts THEN UPDATE SET *
                 WHEN NOT MATCHED THEN INSERT *
-                """
-            )
+                """,
+                [F.lit(lo_val), F.lit(hi_val)],
+            ) # Positional arguments are supported in spark 3.5.x so i can use it here :)
         finally:
             session.catalog.dropTempView(view)
     finally:
