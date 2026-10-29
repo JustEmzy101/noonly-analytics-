@@ -79,7 +79,7 @@ EVENT_SCHEMA = T.StructType(
 TARGET_COLUMNS = [
     "event_id", "producer_id", "sequence_number", "event_type", "customer_id",
     "product_id", "product_category", "quantity", "unit_price", "total_amount",
-    "event_ts", "event_date", "kafka_key", "kafka_partition", "kafka_offset",
+    "event_ts", "event_date", "kafka_key","kafka_topic", "kafka_partition", "kafka_offset",
     "kafka_timestamp", "ingest_ts", "raw_payload",
 ]
 
@@ -168,6 +168,7 @@ def ensure_target_table() -> None:
             event_ts TIMESTAMP,
             event_date DATE,
             kafka_key STRING,
+            kafka_topic STRING,
             kafka_partition INT,
             kafka_offset BIGINT,
             kafka_timestamp TIMESTAMP,
@@ -215,6 +216,7 @@ def ensure_target_table() -> None:
         f"""
         CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
             reject_reason   STRING,
+            kafka_topic     STRING,
             kafka_key       STRING,
             kafka_partition INT,
             kafka_offset    BIGINT,
@@ -263,10 +265,6 @@ def write_bronze(batch_df, batch_id: int) -> None:
     view = f"bronze_batch_{batch_id}"
     
     try:
-        # 2. Corrected session.head(1) to out.head(1)
-        if not out.head(1):
-            logger.info("Batch %s is empty, skipping", batch_id)
-            return
         view_created = False
         out.createOrReplaceTempView(view)
         view_created=True
@@ -286,54 +284,62 @@ def write_bronze(batch_df, batch_id: int) -> None:
     finally:
         if view_created:
             session.catalog.dropTempView(view)
-            out.unpersist()
+        out.unpersist()
 
 def write_rejected(rejected_df, batch_id: int) -> None:
     """Idempotent write to the dead-letter table (dedupe on Kafka coordinates)."""
-    out = rejected_df.select(
-        "reject_reason",
-        "kafka_key",
-        "kafka_partition",
-        "kafka_offset",
-        "kafka_timestamp",
-        "raw_payload",
-        F.current_timestamp().alias("rejected_ts"),
-        F.lit(batch_id).cast("bigint").alias("batch_id"),
-    )
-
-    n = out.count()  # cheap: the batch is persisted by the caller
-    if n == 0:
+    if rejected_df.isEmpty():
+        logger.warning("Nothing to be rejected is batch %s",batch_id)
         return
-    logger.warning("Batch %s: %s rejected rows", batch_id, n)
-
-    session = out.sparkSession  # the batch's cloned session, where the view lives
-    view = f"rejected_batch_{batch_id}"
-    out.createOrReplaceTempView(view)
-    try:
-        session.sql(
-            f"""
-            MERGE INTO {REJECTED_TABLE} AS t
-            USING {view} AS s
-            ON  t.kafka_partition = s.kafka_partition
-            AND t.kafka_offset    = s.kafka_offset
-            WHEN NOT MATCHED THEN INSERT *
-            """
+    
+    else:
+        out = rejected_df.select(
+            "reject_reason",
+            "kafka_topic",
+            "kafka_key",
+            "kafka_partition",
+            "kafka_offset",
+            "kafka_timestamp",
+            "raw_payload",
+            F.current_timestamp().alias("rejected_ts"),
+            F.lit(batch_id).cast("bigint").alias("batch_id"),
         )
-    finally:
-        session.catalog.dropTempView(view)
+
+        #n = out.count()  # why force computation as we can use .isEmpty method to hit the metadata only of the DF !
+        #if n == 0:
+
+        session = out.sparkSession  # the batch's cloned session, where the view lives
+        view = f"rejected_batch_{batch_id}"
+        out.createOrReplaceTempView(view)
+        try:
+            session.sql(
+                f"""
+                MERGE INTO {REJECTED_TABLE} AS t
+                USING {view} AS s
+                ON  t.kafka_topic     = s.kafka_topic
+                AND t.kafka_partition = s.kafka_partition
+                AND t.kafka_offset    = s.kafka_offset
+                WHEN NOT MATCHED THEN INSERT *
+                """
+            )
+        finally:
+            session.catalog.dropTempView(view)
 
 
 def ingest_batch(batch_df, batch_id: int) -> None:
     batch_df = batch_df.persist()  # one Kafka read instead of several
     session = batch_df.sparkSession
     try:
-        if not batch_df.head(1):
+        if batch_df.isEmpty():
             logger.info("Batch %s is empty, skipping", batch_id)
             return
 
         write_bronze(batch_df, batch_id)
 
-        now_epoch = int(time.time()) # register the time of rejection 
+        now_epoch = int(time.time()) # NOTE: time of rejection for further analysis if system went haywire 
+        
+        #TODO: Replace the UDF with spark-native methods or switch it to JAVA avoidiong Py4J performance hit
+
         classified = batch_df.withColumn(
             "reject_reason",
             F.coalesce(
@@ -347,6 +353,7 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         )
 
         duplicate_window = Window.partitionBy("event_id").orderBy(
+            F.col("kafka_topic").asc_nulls_last(),
             F.col("kafka_partition").asc_nulls_last(),
             F.col("kafka_offset").asc_nulls_last(),
         )
@@ -359,15 +366,15 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 "duplicate_event_id",
             ).otherwise(F.col("reject_reason")),
         )
-        write_rejected(classified.filter("reject_reason IS NOT NULL"), batch_id)
-
+        write_rejected(classified.filter(F.col("reject_reason").isNotNull()), batch_id)
         valid = classified.filter("reject_reason IS NULL").filter(F.col("event_id").isNotNull())
 
         w = Window.partitionBy("event_id").orderBy(
                 F.col("event_ts").desc(),
+                F.col("kafka_topic").desc(),
                 F.col("kafka_timestamp").desc(),
                 F.col("kafka_partition").desc(),
-                F.col("kafka_offset").desc(),
+                F.col("kafka_offset").desc()
                 )
         incoming = (
             valid.withColumn("_rn", F.row_number().over(w))
@@ -426,7 +433,7 @@ def ts_ago_minutes(minutes: int) -> str:
     ).first()[0]
 
 
-_last_orphan_cleanup: float | None = None
+_last_orphan_cleanup: float | None = None # TODO: Change that architecture as this variable is not thread-safe and can altered by other threads
 
 
 def run_maintenance(batch_id: int) -> None:
