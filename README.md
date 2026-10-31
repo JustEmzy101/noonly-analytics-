@@ -679,9 +679,10 @@ This is a local development stack. Never expose it to an untrusted network.
 - Duplicate `event_id`s are dead-lettered only within a micro-batch. Duplicates
   in later batches are deduplicated by the MERGE path. Within a batch, the
   lowest partition/offset is kept.
-- Payload validation runs as a Python UDF. That is fine at the demo's default
-  rate, but a high-throughput deployment should use native Spark expressions
-  or a stricter JSON parser.
+- Payload validation uses Spark-native expressions. It approximates the Python
+  validator; strict JSON scalar types, nested duplicate keys and some
+  `event_ts` edge cases still need a JVM strict parser for exact parity. See the
+  `TODO(native-validator)` block in `streaming/kafka_to_iceberg.py`.
 - There are unit tests for payload validation, but no CI yet.
 - Ranger's static XML prevents the database password from being fully managed
   through `.env`.
