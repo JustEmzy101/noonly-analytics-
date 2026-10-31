@@ -34,3 +34,7 @@ venv/
 .vscode/
 .DS_Store
 *.log
+
+# back-and-forth files
+streaming/remove_udf.py
+streaming/udf-to-spark.txt
