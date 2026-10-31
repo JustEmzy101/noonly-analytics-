@@ -55,5 +55,5 @@ USER root
 
 COPY --from=builder /opt/jars/ /opt/spark/jars/
 COPY config/spark/spark-defaults.conf /opt/spark/conf/spark-defaults.conf
-
+RUN pip3 install --no-cache-dir kafka-python-ng==2.2.3
 USER spark

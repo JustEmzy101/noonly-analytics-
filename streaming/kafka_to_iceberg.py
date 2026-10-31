@@ -1,13 +1,15 @@
 import logging
 import os
 import socket
+import sys
 import time
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 from payload_validation import classify_payload
-# python UDF adds has it's issue so it should be implemented as JAVA to avoid switching Java to Python and vice versa but it can work on low-load
-
+from kafka import KafkaAdminClient
+from kafka.admin import NewTopic
+from kafka.errors import KafkaError, NoBrokersAvailable, TopicAlreadyExistsError, UnknownTopicOrPartitionError
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -79,7 +81,7 @@ EVENT_SCHEMA = T.StructType(
 TARGET_COLUMNS = [
     "event_id", "producer_id", "sequence_number", "event_type", "customer_id",
     "product_id", "product_category", "quantity", "unit_price", "total_amount",
-    "event_ts", "event_date", "kafka_key","kafka_topic", "kafka_partition", "kafka_offset",
+    "event_ts", "kafka_key","kafka_topic", "kafka_partition", "kafka_offset",
     "kafka_timestamp", "ingest_ts", "raw_payload",
 ]
 
@@ -87,46 +89,130 @@ TARGET_COLUMNS = [
 # --------------------------------------------------------------------------- #
 # Setup
 # --------------------------------------------------------------------------- #
-def wait_for_kafka() -> None:
-    host, port = KAFKA_BOOTSTRAP_SERVERS.split(":", 1)
-    port_number = int(port)
+def wait_for_kafka_admin() -> KafkaAdminClient:
+    last_error: Exception | None = None
 
     for attempt in range(1, WAIT_FOR_KAFKA_ATTEMPTS + 1):
+        admin = None
         try:
+            admin = KafkaAdminClient(
+                bootstrap_servers=[
+                    server.strip()
+                    for server in KAFKA_BOOTSTRAP_SERVERS.split(",")
+                    if server.strip()
+                ],
+                client_id=APP_NAME,
+                request_timeout_ms=5_000,
+                api_version_auto_timeout_ms=5_000,
+            )
+            topics = admin.list_topics()
             logger.info(
-                "Waiting for Kafka at %s (attempt %s/%s)",
+                "Kafka reachable at %s; %s topics visible",
                 KAFKA_BOOTSTRAP_SERVERS,
+                len(topics),
+            )
+            return admin
+        except (NoBrokersAvailable, KafkaError) as exc:
+            last_error = exc
+            if admin is not None:
+                admin.close()
+            logger.warning(
+                "Kafka not ready (attempt %s/%s): %s",
                 attempt,
                 WAIT_FOR_KAFKA_ATTEMPTS,
+                exc,
             )
-            with socket.create_connection((host, port_number), timeout=5):
-                logger.info("Kafka is reachable at %s", KAFKA_BOOTSTRAP_SERVERS)
-                return
-        except OSError:
             time.sleep(WAIT_FOR_KAFKA_DELAY_SECONDS)
 
-    raise RuntimeError(f"Kafka at {KAFKA_BOOTSTRAP_SERVERS} did not become reachable in time")
+    raise RuntimeError(
+        f"Kafka at {KAFKA_BOOTSTRAP_SERVERS} did not become reachable in time"
+    ) from last_error
 
 
-spark = (
-    SparkSession.builder.appName(APP_NAME)
-    .config("spark.sql.session.timeZone", "UTC") # Using UTC timezone since Egypt switches between timezones in summer from GMT+2 to GMT+3
-    .config("spark.sql.shuffle.partitions", OUTPUT_SHUFFLE_PARTITIONS)
-    .config("spark.sql.catalog.nessie.warehouse", f"s3://{S3_BUCKET}/")
-    .config("spark.sql.catalog.nessie.ref", NESSIE_REF)
-    .config("spark.sql.catalog.nessie.s3.endpoint", S3_ENDPOINT)
-    .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
-    .config(
-        "spark.hadoop.fs.s3a.aws.credentials.provider",
-        "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
+def ensure_topic(admin: KafkaAdminClient) -> None:
+    try:
+        if KAFKA_TOPIC in admin.list_topics():
+            logger.info("Topic %s already exists", KAFKA_TOPIC)
+            return
+
+    except UnknownTopicOrPartitionError:
+        logger.error("topic %s doesn't exist, Exiting Spark App", KAFKA_TOPIC)
+        sys.exit(1)
+
+
+def build_spark() -> SparkSession:
+    spark = (
+        SparkSession.builder.appName(APP_NAME)
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.shuffle.partitions", OUTPUT_SHUFFLE_PARTITIONS)
+        .config("spark.sql.catalog.nessie.warehouse", f"s3://{S3_BUCKET}/")
+        .config("spark.sql.catalog.nessie.ref", NESSIE_REF)
+        .config("spark.sql.catalog.nessie.s3.endpoint", S3_ENDPOINT)
+        .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+        .config(
+            "spark.hadoop.fs.s3a.aws.credentials.provider",
+            "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
+        )
+        .getOrCreate()
     )
-    .getOrCreate()
-)
-spark.sparkContext.setLogLevel("WARN")
-spark.sparkContext.addPyFile(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "payload_validation.py")
-)
+    spark.sparkContext.setLogLevel("WARN")
+    spark.sparkContext.addPyFile(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "payload_validation.py")
+    )
+    return spark
 
+
+def build_stream(spark: SparkSession):
+    raw_stream = (
+        spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)
+        .option("subscribe", KAFKA_TOPIC)
+        .option("startingOffsets", KAFKA_STARTING_OFFSETS)
+        .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
+        .option("failOnDataLoss", "false")
+        .load()
+    )
+
+    parsed_stream = (
+        raw_stream.select(
+            F.col("topic").alias("kafka_topic"),
+            F.col("key").cast("string").alias("kafka_key"),
+            F.col("value").alias("raw_value"),
+            F.col("value").cast("string").alias("raw_payload"),
+            F.col("partition").cast("int").alias("kafka_partition"),
+            F.col("offset").cast("bigint").alias("kafka_offset"),
+            F.col("timestamp").alias("kafka_timestamp"),
+        )
+        .withColumn("payload", F.from_json(F.col("raw_payload"), EVENT_SCHEMA))
+        .select(
+            "kafka_topic",
+            "kafka_key",
+            "raw_value",
+            "kafka_partition",
+            "kafka_offset",
+            "kafka_timestamp",
+            "raw_payload",
+            F.col("payload.event_id").alias("event_id"),
+            F.col("payload.producer_id").alias("producer_id"),
+            F.col("payload.sequence_number").alias("sequence_number"),
+            F.col("payload.event_type").alias("event_type"),
+            F.col("payload.customer_id").alias("customer_id"),
+            F.col("payload.product_id").alias("product_id"),
+            F.col("payload.product_category").alias("product_category"),
+            F.col("payload.quantity").alias("quantity"),
+            F.col("payload.unit_price").alias("unit_price"),
+            F.col("payload.total_amount").alias("total_amount"),
+            F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
+        )
+        .withColumn("ingest_ts", F.current_timestamp()))
+
+    return (
+        parsed_stream.writeStream.outputMode("append")
+        .trigger(processingTime=TRIGGER_INTERVAL)
+        .option("checkpointLocation", CHECKPOINT_LOCATION)
+        .foreachBatch(process_batch)
+        .start()
+    )
 
 def _build_payload_classifier(max_future_minutes: int, max_age_days: int):
     def _classify(raw_value, kafka_key, now_epoch):
@@ -149,7 +235,7 @@ classify_payload_udf = _build_payload_classifier(
 )
 
 
-def ensure_target_table() -> None:
+def ensure_target_table(spark: SparkSession) -> None:
     logger.info("Ensuring namespace and Iceberg tables exist")
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}")
     spark.sql(
@@ -166,7 +252,6 @@ def ensure_target_table() -> None:
             unit_price DOUBLE,
             total_amount DOUBLE,
             event_ts TIMESTAMP,
-            event_date DATE,
             kafka_key STRING,
             kafka_topic STRING,
             kafka_partition INT,
@@ -275,12 +360,13 @@ def write_bronze(batch_df, batch_id: int) -> None:
             ON  t.kafka_topic     = s.kafka_topic
             AND t.kafka_partition = s.kafka_partition
             AND t.kafka_offset    = s.kafka_offset
+            AND t.ingest_ts >= s.ingest_ts - INTERVAL 2 DAYS
             WHEN NOT MATCHED THEN INSERT *
             """
         )
     except Exception as e:
-        logger.error("Failed to merge batch %s: %s", batch_id, str(e))
-        raise e
+        logger.exception("Failed to merge batch %s: %s", batch_id, str(e))
+        raise 
     finally:
         if view_created:
             session.catalog.dropTempView(view)
@@ -289,42 +375,47 @@ def write_bronze(batch_df, batch_id: int) -> None:
 def write_rejected(rejected_df, batch_id: int) -> None:
     """Idempotent write to the dead-letter table (dedupe on Kafka coordinates)."""
     if rejected_df.isEmpty():
-        logger.warning("Nothing to be rejected is batch %s",batch_id)
+        logger.info("Nothing to be rejected is batch %s",batch_id)
         return
     
     else:
-        out = rejected_df.select(
-            "reject_reason",
-            "kafka_topic",
-            "kafka_key",
-            "kafka_partition",
-            "kafka_offset",
-            "kafka_timestamp",
-            "raw_payload",
-            F.current_timestamp().alias("rejected_ts"),
-            F.lit(batch_id).cast("bigint").alias("batch_id"),
-        )
-
-        #n = out.count()  # why force computation as we can use .isEmpty method to hit the metadata only of the DF !
-        #if n == 0:
-
-        session = out.sparkSession  # the batch's cloned session, where the view lives
-        view = f"rejected_batch_{batch_id}"
-        out.createOrReplaceTempView(view)
         try:
-            session.sql(
-                f"""
-                MERGE INTO {REJECTED_TABLE} AS t
-                USING {view} AS s
-                ON  t.kafka_topic     = s.kafka_topic
-                AND t.kafka_partition = s.kafka_partition
-                AND t.kafka_offset    = s.kafka_offset
-                WHEN NOT MATCHED THEN INSERT *
-                """
+            out = rejected_df.select(
+                "reject_reason",
+                "kafka_topic",
+                "kafka_key",
+                "kafka_partition",
+                "kafka_offset",
+                "kafka_timestamp",
+                "raw_payload",
+                F.current_timestamp().alias("rejected_ts"),
+                F.lit(batch_id).cast("bigint").alias("batch_id"),
             )
-        finally:
-            session.catalog.dropTempView(view)
 
+
+            session = out.sparkSession  # the batch's cloned session, where the view lives
+            view = f"rejected_batch_{batch_id}"
+            out.createOrReplaceTempView(view)
+            try:
+                session.sql(
+                    f"""
+                    MERGE INTO {REJECTED_TABLE} AS t
+                    USING {view} AS s
+                    ON  t.kafka_topic     = s.kafka_topic
+                    AND t.kafka_partition = s.kafka_partition
+                    AND t.kafka_offset    = s.kafka_offset
+                    AND t.rejected_ts >= s.rejected_ts - INTERVAL 2 DAYS
+                    WHEN NOT MATCHED THEN INSERT *
+                    """
+                )
+            finally:
+                session.catalog.dropTempView(view)
+        except Exception:
+            logger.exception(
+                "Merging rejected data has failed on batch %s",
+                batch_id,
+            )
+            raise
 
 def ingest_batch(batch_df, batch_id: int) -> None:
     batch_df = batch_df.persist()  # one Kafka read instead of several
@@ -351,11 +442,13 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 F.when(F.col("event_ts").isNull(), "unparseable_event_ts"),
             ),
         )
-
         duplicate_window = Window.partitionBy("event_id").orderBy(
-            F.col("kafka_topic").asc_nulls_last(),
-            F.col("kafka_partition").asc_nulls_last(),
-            F.col("kafka_offset").asc_nulls_last(),
+             F.col("reject_reason").isNull().desc(),   # valid rows before rejected rows
+             F.col("event_ts").desc_nulls_last(),      # newest event wins
+             F.col("kafka_timestamp").desc_nulls_last(),
+             F.col("kafka_topic").desc_nulls_last(),
+             F.col("kafka_partition").desc_nulls_last(),
+             F.col("kafka_offset").desc_nulls_last(),  # deterministic tie-breaker
         )
         classified = classified.withColumn(
             "_duplicate_rn", F.row_number().over(duplicate_window)
@@ -369,18 +462,7 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         write_rejected(classified.filter(F.col("reject_reason").isNotNull()), batch_id)
         valid = classified.filter("reject_reason IS NULL").filter(F.col("event_id").isNotNull())
 
-        w = Window.partitionBy("event_id").orderBy(
-                F.col("event_ts").desc(),
-                F.col("kafka_topic").desc(),
-                F.col("kafka_timestamp").desc(),
-                F.col("kafka_partition").desc(),
-                F.col("kafka_offset").desc()
-                )
-        incoming = (
-            valid.withColumn("_rn", F.row_number().over(w))
-            .filter("_rn = 1")
-            .select(*TARGET_COLUMNS)
-                )
+        incoming = valid.select(*TARGET_COLUMNS)
 
         # Min/max bounds on event_ts so the MERGE only touches nearby partitions
         tol = MERGE_TOLERANCE_DAYS
@@ -435,6 +517,7 @@ def ts_ago_minutes(minutes: int) -> str:
 
 _last_orphan_cleanup: float | None = None # TODO: Change that architecture as this variable is not thread-safe and can altered by other threads
 
+# FIX:: that's a whole shenanigan must go away as it runs completly rolling
 
 def run_maintenance(batch_id: int) -> None:
     global _last_orphan_cleanup
@@ -539,74 +622,29 @@ def run_maintenance(batch_id: int) -> None:
 
 def process_batch(batch_df, batch_id: int) -> None:
     ingest_batch(batch_df, batch_id)
-    run_maintenance(batch_id)  # runs even when the batch was empty
+   # run_maintenance(batch_id)  # runs even when the batch was empty
+
+def main() -> None:
+    admin = wait_for_kafka_admin()
+    try:
+        ensure_topic(admin)
+    finally:
+        admin.close()
+
+    spark = build_spark()
+    try:
+        ensure_target_table(spark)
+        query = build_stream(spark)
+
+        try:
+            query.awaitTermination()
+        except KeyboardInterrupt:
+            logger.info("Stopping streaming query")
+        finally:
+            query.stop()
+    finally:
+        spark.stop()
 
 
-# --------------------------------------------------------------------------- #
-# Stream definition
-# --------------------------------------------------------------------------- #
-wait_for_kafka()
-ensure_target_table()
-
-raw_stream = (
-    spark.readStream.format("kafka")
-    .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)
-    .option("subscribe", KAFKA_TOPIC)
-    .option("startingOffsets", KAFKA_STARTING_OFFSETS)
-    .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
-    .option("failOnDataLoss", "false")
-    .load()
-)
-
-parsed_stream = (
-    raw_stream.select(
-        F.col("topic").alias("kafka_topic"),
-        F.col("key").cast("string").alias("kafka_key"),
-        F.col("value").alias("raw_value"),
-        F.col("value").cast("string").alias("raw_payload"),
-        F.col("partition").cast("int").alias("kafka_partition"),
-        F.col("offset").cast("bigint").alias("kafka_offset"),
-        F.col("timestamp").alias("kafka_timestamp"),
-    )
-    .withColumn("payload", F.from_json(F.col("raw_payload"), EVENT_SCHEMA))
-    .select(
-        "kafka_topic",
-        "kafka_key",
-        "raw_value",
-        "kafka_partition",
-        "kafka_offset",
-        "kafka_timestamp",
-        "raw_payload",
-        F.col("payload.event_id").alias("event_id"),
-        F.col("payload.producer_id").alias("producer_id"),
-        F.col("payload.sequence_number").alias("sequence_number"),
-        F.col("payload.event_type").alias("event_type"),
-        F.col("payload.customer_id").alias("customer_id"),
-        F.col("payload.product_id").alias("product_id"),
-        F.col("payload.product_category").alias("product_category"),
-        F.col("payload.quantity").alias("quantity"),
-        F.col("payload.unit_price").alias("unit_price"),
-        F.col("payload.total_amount").alias("total_amount"),
-        F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
-    )
-    .withColumn("event_date", F.to_date(F.col("event_ts")))
-    .withColumn("ingest_ts", F.current_timestamp())
-)
-
-query = (
-    parsed_stream.writeStream.outputMode("append")
-    .trigger(processingTime=TRIGGER_INTERVAL)
-    .option("checkpointLocation", CHECKPOINT_LOCATION)
-    .foreachBatch(process_batch)
-    .start()
-)
-
-logger.info(
-    "Started streaming query from topic '%s' into bronze '%s' and silver '%s' with trigger '%s'",
-    KAFKA_TOPIC,
-    FULL_RAW_TABLE,
-    FULL_TABLE_NAME,
-    TRIGGER_INTERVAL,
-)
-
-query.awaitTermination()
+if __name__ == "__main__":
+    main()
