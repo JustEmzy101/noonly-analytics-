@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
-REQUIRED_FIELDS = (
+BASE_REQUIRED_FIELDS = (
     "event_id",
     "producer_id",
     "sequence_number",
@@ -19,10 +19,52 @@ REQUIRED_FIELDS = (
     "event_ts",
 )
 
-# Keep these values in sync with producer/app.py.
-ALLOWED_EVENT_TYPES = frozenset({"view", "add_to_cart", "checkout", "purchase"})
+# Kept for callers that still mean the v1 contract.
+REQUIRED_FIELDS = BASE_REQUIRED_FIELDS
+
+V2_REQUIRED_FIELDS = BASE_REQUIRED_FIELDS + (
+    "schema_version",
+    "session_id",
+    "order_id",
+    "customer_segment",
+    "country",
+    "region",
+    "product_brand",
+    "discount_amount",
+    "tax_amount",
+    "shipping_amount",
+    "currency",
+    "channel",
+    "device_type",
+    "payment_method",
+)
+
+V2_OPTIONAL_FIELDS = (
+    "campaign_id",
+    "promo_code",
+    "original_order_id",
+    "refund_amount",
+    "return_reason",
+    "payment_status",
+)
+
+V2_ALLOWED_FIELDS = V2_REQUIRED_FIELDS + V2_OPTIONAL_FIELDS
+
+# Keep these values in sync with producer/app.py and reference/retail_reference.py.
+ALLOWED_EVENT_TYPES = frozenset(
+    {"view", "add_to_cart", "checkout", "purchase", "refund"}
+)
 ALLOWED_PRODUCT_CATEGORIES = frozenset(
     {"books", "electronics", "fashion", "home", "sports"}
+)
+ALLOWED_CUSTOMER_SEGMENTS = frozenset({"bronze", "silver", "gold", "platinum"})
+ALLOWED_CURRENCIES = frozenset({"USD", "EUR", "GBP", "CAD", "AUD", "JPY"})
+ALLOWED_CHANNELS = frozenset({"web", "mobile_app", "store", "partner"})
+ALLOWED_DEVICE_TYPES = frozenset(
+    {"desktop", "mobile", "ios", "android", "pos", "api"}
+)
+ALLOWED_PAYMENT_METHODS = frozenset(
+    {"card", "paypal", "apple_pay", "bank_transfer"}
 )
 
 MAX_EVENT_ID_LENGTH = 128
@@ -52,6 +94,10 @@ def _is_int(value: Any) -> bool:
 
 def _is_number(value: Any) -> bool:
     return _is_int(value) or isinstance(value, float)
+
+
+def _non_empty_string(value: Any) -> bool:
+    return isinstance(value, str) and value != ""
 
 
 def _event_ts_reason(
@@ -91,6 +137,73 @@ def _event_ts_reason(
     return None
 
 
+def _money_field_reason(
+    payload: dict[str, Any],
+    field: str,
+    allow_zero: bool,
+) -> str | None:
+    value = payload.get(field)
+    if not _is_number(value):
+        return f"invalid_{field}"
+    if not math.isfinite(value):
+        return f"non_finite_{field}"
+    if value < 0 or (not allow_zero and value == 0):
+        return f"non_positive_{field}" if not allow_zero else f"negative_{field}"
+    return None
+
+
+def _v2_reason(payload: dict[str, Any], is_v2: bool) -> str | None:
+    if not is_v2:
+        return None
+
+    for field in (
+        "session_id",
+        "order_id",
+        "customer_segment",
+        "country",
+        "region",
+        "product_brand",
+        "currency",
+        "channel",
+        "device_type",
+        "payment_method",
+    ):
+        if not _non_empty_string(payload.get(field)):
+            return f"invalid_{field}"
+
+    if payload["customer_segment"] not in ALLOWED_CUSTOMER_SEGMENTS:
+        return "unknown_customer_segment"
+    if payload["currency"] not in ALLOWED_CURRENCIES:
+        return "unknown_currency"
+    if payload["channel"] not in ALLOWED_CHANNELS:
+        return "unknown_channel"
+    if payload["device_type"] not in ALLOWED_DEVICE_TYPES:
+        return "unknown_device_type"
+    if payload["payment_method"] not in ALLOWED_PAYMENT_METHODS:
+        return "unknown_payment_method"
+
+    for field in ("discount_amount", "tax_amount", "shipping_amount"):
+        reason = _money_field_reason(payload, field, allow_zero=True)
+        if reason is not None:
+            return reason
+
+    for field in ("campaign_id", "promo_code", "original_order_id", "return_reason", "payment_status"):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"invalid_{field}"
+
+    if payload["event_type"] == "refund":
+        if not _non_empty_string(payload.get("original_order_id")):
+            return "invalid_original_order_id"
+        reason = _money_field_reason(payload, "refund_amount", allow_zero=False)
+        if reason is not None:
+            return reason
+        if abs(payload["refund_amount"] - payload["total_amount"]) > TOTAL_AMOUNT_TOLERANCE:
+            return "inconsistent_refund_amount"
+
+    return None
+
+
 def classify_payload(
     raw_value: Any,
     kafka_key: Any,
@@ -103,9 +216,8 @@ def classify_payload(
         now_epoch = int(datetime.now(timezone.utc).timestamp())
 
     if raw_value is None:
-        return "null_payload" # Empty Payload
+        return "null_payload"
 
-# Raw data came in as invalid format
     if isinstance(raw_value, memoryview):
         raw_value = raw_value.tobytes()
     elif isinstance(raw_value, bytearray):
@@ -115,10 +227,9 @@ def classify_payload(
     if not isinstance(raw_value, bytes):
         return "invalid_json"
 
-    # Empty payload
     if raw_value == b"":
         return "empty_payload"
-    if raw_value.startswith(b"\xef\xbb\xbf"): # out-of-contract format
+    if raw_value.startswith(b"\xef\xbb\xbf"):
         return "utf8_bom"
 
     try:
@@ -140,7 +251,14 @@ def classify_payload(
     if not payload:
         return "empty_json_object"
 
-    missing = [field for field in REQUIRED_FIELDS if field not in payload]
+    schema_version = payload.get("schema_version", 1)
+    if not _is_int(schema_version) or schema_version not in (1, 2):
+        return "invalid_schema_version"
+    is_v2 = schema_version == 2
+
+    required_fields = V2_REQUIRED_FIELDS if is_v2 else BASE_REQUIRED_FIELDS
+    allowed_fields = V2_ALLOWED_FIELDS if is_v2 else BASE_REQUIRED_FIELDS
+    missing = [field for field in required_fields if field not in payload]
     if missing:
         if "event_id" in missing:
             return "missing_event_id"
@@ -154,8 +272,7 @@ def classify_payload(
             return "missing_product_category"
         return "missing_required_fields"
 
-    # Upstream changes added new field
-    if set(payload) - set(REQUIRED_FIELDS):
+    if set(payload) - set(allowed_fields):
         return "extra_fields"
 
     event_id = payload["event_id"]
@@ -227,7 +344,22 @@ def classify_payload(
         return "non_finite_total_amount"
     if total_amount <= 0:
         return "non_positive_total_amount"
-    if abs(total_amount - round(quantity * unit_price, 2)) > TOTAL_AMOUNT_TOLERANCE:
+
+    v2_reason = _v2_reason(payload, is_v2)
+    if v2_reason is not None:
+        return v2_reason
+
+    if is_v2:
+        expected_total = round(
+            quantity * unit_price
+            - payload["discount_amount"]
+            + payload["tax_amount"]
+            + payload["shipping_amount"],
+            2,
+        )
+    else:
+        expected_total = round(quantity * unit_price, 2)
+    if abs(total_amount - expected_total) > TOTAL_AMOUNT_TOLERANCE:
         return "inconsistent_total_amount"
 
     event_ts_reason = _event_ts_reason(

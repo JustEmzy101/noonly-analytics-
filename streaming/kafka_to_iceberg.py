@@ -1,23 +1,28 @@
 import logging
 import os
-import socket
-import sys
+import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 from payload_validation import (
+    ALLOWED_CHANNELS,
+    ALLOWED_CURRENCIES,
+    ALLOWED_CUSTOMER_SEGMENTS,
+    ALLOWED_DEVICE_TYPES,
     ALLOWED_EVENT_TYPES,
+    ALLOWED_PAYMENT_METHODS,
     ALLOWED_PRODUCT_CATEGORIES,
+    BASE_REQUIRED_FIELDS,
     MAX_EVENT_ID_LENGTH,
-    REQUIRED_FIELDS,
     TOTAL_AMOUNT_TOLERANCE,
+    V2_ALLOWED_FIELDS,
+    V2_REQUIRED_FIELDS,
 )
 from kafka import KafkaAdminClient
-from kafka.admin import NewTopic
-from kafka.errors import KafkaError, NoBrokersAvailable, TopicAlreadyExistsError, UnknownTopicOrPartitionError
+from kafka.errors import KafkaError, NoBrokersAvailable
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -28,16 +33,32 @@ logger = logging.getLogger("spark-kafka-to-iceberg")
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
+_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _env_identifier(name: str, default: str) -> str:
+    value = os.getenv(name, default).strip()
+    if not _IDENTIFIER.fullmatch(value):
+        raise ValueError(
+            f"{name} must be a single SQL identifier matching "
+            f"{_IDENTIFIER.pattern!r}; got {value!r}"
+        )
+    return value
+
+
 APP_NAME = os.getenv("SPARK_APP_NAME", "spark-kafka-to-iceberg")
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "events")
 KAFKA_STARTING_OFFSETS = os.getenv("KAFKA_STARTING_OFFSETS", "earliest")
+KAFKA_FAIL_ON_DATA_LOSS = os.getenv(
+    "KAFKA_FAIL_ON_DATA_LOSS", "true"
+).strip().lower() in {"1", "true", "yes", "on"}
 MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "50000")
 TRIGGER_INTERVAL = os.getenv("TRIGGER_INTERVAL", "30 seconds")
-ICEBERG_CATALOG = os.getenv("ICEBERG_CATALOG", "nessie")
-ICEBERG_NAMESPACE = os.getenv("ICEBERG_NAMESPACE", "streaming")
-ICEBERG_TABLE = os.getenv("ICEBERG_TABLE", "events")
-ICEBERG_RAW_TABLE = os.getenv("ICEBERG_RAW_TABLE", "events_raw")
+ICEBERG_CATALOG = _env_identifier("ICEBERG_CATALOG", "nessie")
+ICEBERG_NAMESPACE = _env_identifier("ICEBERG_NAMESPACE", "streaming")
+ICEBERG_TABLE = _env_identifier("ICEBERG_TABLE", "events")
+ICEBERG_RAW_TABLE = _env_identifier("ICEBERG_RAW_TABLE", "events_raw")
 NESSIE_REF = os.getenv("NESSIE_REF", "main")
 S3_BUCKET = os.getenv("S3_BUCKET", "warehouse")
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://minio:9000")
@@ -49,14 +70,8 @@ OUTPUT_SHUFFLE_PARTITIONS = os.getenv("OUTPUT_SHUFFLE_PARTITIONS", "2")
 WAIT_FOR_KAFKA_ATTEMPTS = int(os.getenv("WAIT_FOR_KAFKA_ATTEMPTS", "60"))
 WAIT_FOR_KAFKA_DELAY_SECONDS = int(os.getenv("WAIT_FOR_KAFKA_DELAY_SECONDS", "5"))
 
-MERGE_TOLERANCE_DAYS = int(os.getenv("MERGE_TOLERANCE_DAYS", "1"))
 EVENT_TS_MAX_FUTURE_MINUTES = int(os.getenv("EVENT_TS_MAX_FUTURE_MINUTES", "5"))
 EVENT_TS_MAX_AGE_DAYS = int(os.getenv("EVENT_TS_MAX_AGE_DAYS", "30"))
-COMPACT_EVERY = int(os.getenv("COMPACT_EVERY_N_BATCHES", "10"))    # ~5 min at 30s
-SNAPSHOT_EXPIRE_MINUTES = int(os.getenv("SNAPSHOT_EXPIRE_MINUTES", "30"))
-SNAPSHOT_RETAIN_LAST = int(os.getenv("SNAPSHOT_RETAIN_LAST", "2"))
-ORPHAN_CLEANUP_INTERVAL_SECONDS = int(os.getenv("ORPHAN_CLEANUP_INTERVAL_SECONDS", "7200"))
-ORPHAN_OLDER_THAN_MINUTES = int(os.getenv("ORPHAN_OLDER_THAN_MINUTES", "120"))
 
 FULL_TABLE_NAME = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"
 FULL_RAW_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_RAW_TABLE}"
@@ -67,22 +82,29 @@ PROC_REJECTED_TABLE = f"{ICEBERG_NAMESPACE}.events_rejected"
 MAINTENANCE_TABLES = (
     (PROC_TABLE, True),
     (PROC_RAW_TABLE, False),
-    (PROC_REJECTED_TABLE, False),
-)
-
-EVENT_SCHEMA = T.StructType(
-    [
-        T.StructField("event_id", T.StringType(), False),
-        T.StructField("producer_id", T.StringType(), True),
-        T.StructField("sequence_number", T.IntegerType(), True),
-        T.StructField("event_type", T.StringType(), True),
-        T.StructField("customer_id", T.IntegerType(), True),
-        T.StructField("product_id", T.IntegerType(), True),
-        T.StructField("product_category", T.StringType(), True),
-        T.StructField("quantity", T.IntegerType(), True),
         T.StructField("unit_price", T.DoubleType(), True),
         T.StructField("total_amount", T.DoubleType(), True),
         T.StructField("event_ts", T.StringType(), True),
+        T.StructField("schema_version", T.IntegerType(), True),
+        T.StructField("session_id", T.StringType(), True),
+        T.StructField("order_id", T.StringType(), True),
+        T.StructField("customer_segment", T.StringType(), True),
+        T.StructField("country", T.StringType(), True),
+        T.StructField("region", T.StringType(), True),
+        T.StructField("product_brand", T.StringType(), True),
+        T.StructField("discount_amount", T.DoubleType(), True),
+        T.StructField("tax_amount", T.DoubleType(), True),
+        T.StructField("shipping_amount", T.DoubleType(), True),
+        T.StructField("currency", T.StringType(), True),
+        T.StructField("channel", T.StringType(), True),
+        T.StructField("device_type", T.StringType(), True),
+        T.StructField("campaign_id", T.StringType(), True),
+        T.StructField("promo_code", T.StringType(), True),
+        T.StructField("payment_method", T.StringType(), True),
+        T.StructField("payment_status", T.StringType(), True),
+        T.StructField("original_order_id", T.StringType(), False),
+        T.StructField("refund_amount", T.DoubleType(), False),
+        T.StructField("return_reason", T.StringType(), True),
     ]
 )
 
@@ -116,8 +138,35 @@ DOUBLE_MAX = 1.7976931348623157e308
 TARGET_COLUMNS = [
     "event_id", "producer_id", "sequence_number", "event_type", "customer_id",
     "product_id", "product_category", "quantity", "unit_price", "total_amount",
-    "event_ts", "kafka_key","kafka_topic", "kafka_partition", "kafka_offset",
-    "kafka_timestamp", "ingest_ts", "raw_payload",
+    "event_ts", "kafka_key", "kafka_topic", "kafka_partition", "kafka_offset",
+    "kafka_timestamp", "ingest_ts", "raw_payload", "schema_version", "session_id",
+    "order_id", "customer_segment", "country", "region", "product_brand",
+    "discount_amount", "tax_amount", "shipping_amount", "currency", "channel",
+    "device_type", "campaign_id", "promo_code", "payment_method",
+    "payment_status", "original_order_id", "refund_amount", "return_reason",
+]
+
+V2_COLUMN_DDL = [
+    ("schema_version", "INT"),
+    ("session_id", "STRING"),
+    ("order_id", "STRING"),
+    ("customer_segment", "STRING"),
+    ("country", "STRING"),
+    ("region", "STRING"),
+    ("product_brand", "STRING"),
+    ("discount_amount", "DOUBLE"),
+    ("tax_amount", "DOUBLE"),
+    ("shipping_amount", "DOUBLE"),
+    ("currency", "STRING"),
+    ("channel", "STRING"),
+    ("device_type", "STRING"),
+    ("campaign_id", "STRING"),
+    ("promo_code", "STRING"),
+    ("payment_method", "STRING"),
+    ("payment_status", "STRING"),
+    ("original_order_id", "STRING"),
+    ("refund_amount", "DOUBLE"),
+    ("return_reason", "STRING"),
 ]
 
 
@@ -165,14 +214,14 @@ def wait_for_kafka_admin() -> KafkaAdminClient:
 
 
 def ensure_topic(admin: KafkaAdminClient) -> None:
-    try:
-        if KAFKA_TOPIC in admin.list_topics():
-            logger.info("Topic %s already exists", KAFKA_TOPIC)
-            return
-
-    except UnknownTopicOrPartitionError:
-        logger.error("topic %s doesn't exist, Exiting Spark App", KAFKA_TOPIC)
-        sys.exit(1)
+    """Verify the producer-owned topic exists before attaching the stream."""
+    if KAFKA_TOPIC not in admin.list_topics():
+        raise RuntimeError(
+            f"Kafka topic {KAFKA_TOPIC!r} does not exist at "
+            f"{KAFKA_BOOTSTRAP_SERVERS}. The producer owns topic creation; "
+            "start it first or create the topic explicitly."
+        )
+    logger.info("Attaching to existing Kafka topic %s", KAFKA_TOPIC)
 
 
 def build_spark() -> SparkSession:
@@ -188,6 +237,7 @@ def build_spark() -> SparkSession:
             "spark.hadoop.fs.s3a.aws.credentials.provider",
             "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
         )
+        .config("spark.sql.join.preferSortMergeJoin","false")
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
@@ -201,7 +251,10 @@ def build_stream(spark: SparkSession):
         .option("subscribe", KAFKA_TOPIC)
         .option("startingOffsets", KAFKA_STARTING_OFFSETS)
         .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
-        .option("failOnDataLoss", "false")
+        .option(
+            "failOnDataLoss",
+            "true" if KAFKA_FAIL_ON_DATA_LOSS else "false",
+        )
         .load()
     )
 
@@ -240,6 +293,26 @@ def build_stream(spark: SparkSession):
             F.col("payload.total_amount").alias("total_amount"),
             F.col("payload.event_ts").alias("event_ts_raw"),
             F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
+            F.col("payload.schema_version").alias("schema_version"),
+            F.col("payload.session_id").alias("session_id"),
+            F.col("payload.order_id").alias("order_id"),
+            F.col("payload.customer_segment").alias("customer_segment"),
+            F.col("payload.country").alias("country"),
+            F.col("payload.region").alias("region"),
+            F.col("payload.product_brand").alias("product_brand"),
+            F.col("payload.discount_amount").alias("discount_amount"),
+            F.col("payload.tax_amount").alias("tax_amount"),
+            F.col("payload.shipping_amount").alias("shipping_amount"),
+            F.col("payload.currency").alias("currency"),
+            F.col("payload.channel").alias("channel"),
+            F.col("payload.device_type").alias("device_type"),
+            F.col("payload.campaign_id").alias("campaign_id"),
+            F.col("payload.promo_code").alias("promo_code"),
+            F.col("payload.payment_method").alias("payment_method"),
+            F.col("payload.payment_status").alias("payment_status"),
+            F.col("payload.original_order_id").alias("original_order_id"),
+            F.col("payload.refund_amount").alias("refund_amount"),
+            F.col("payload.return_reason").alias("return_reason"),
         )
         .withColumn("ingest_ts", F.current_timestamp()))
 
@@ -247,56 +320,9 @@ def build_stream(spark: SparkSession):
         parsed_stream.writeStream.outputMode("append")
         .trigger(processingTime=TRIGGER_INTERVAL)
         .option("checkpointLocation", CHECKPOINT_LOCATION)
-        .foreachBatch(process_batch)
+        .foreachBatch(ingest_batch)
         .start()
     )
-
-# TODO(native-validator): No Python UDF is used here. The checks below are
-# Spark-native approximations of payload_validation.classify_payload(). The
-# remaining gaps are:
-#
-# 1. Strict JSON scalar types. from_json coerces values, so the original JSON
-#    token type is lost:
-#      {"customer_id": "4321"} -> 4321   (Python: invalid_customer_id)
-#      {"quantity": 1.0}       -> 1      (Python: fractional_quantity)
-#      {"event_id": 123}       -> "123"  (Python: invalid_event_id)
-#    Booleans can be coerced too. Native Spark 3.5 has no Variant/try_parse_json
-#    that preserves the source token type.
-# 2. JSON shape. invalid_json, json_array and json_scalar are approximated by
-#    probing from_json with struct/array schemas and a scalar regex. Malformed
-#    arrays, trailing tokens and some permissive-parser cases can map to a
-#    different reason than Python's json.loads.
-# 3. Duplicate keys. Only top-level duplicates are detected. Nested duplicate
-#    keys are not. Verify that json_object_keys preserves duplicate field names
-#    on Spark 3.5.9 before relying on this check.
-# 4. invalid_utf8 uses an encode/decode round-trip heuristic. It needs parity
-#    tests; a strict JVM parser is authoritative.
-# 5. event_ts. Python datetime.fromisoformat accepts more ISO-8601 forms than
-#    the regexes below (for example +0000 and +00). Spark to_timestamp may also
-#    normalize invalid dates such as 2026-02-30. Non-string event_ts values can
-#    become null or a string before validation, turning wrong_type_event_ts into
-#    missing_event_ts or event_ts_epoch_millis.
-# 6. Integer fields. Spark IntegerType can overflow or coerce numeric strings;
-#    Python ints are arbitrary precision and _is_int rejects floats/booleans.
-# 7. fractional_quantity. 1.0 is detected from the raw token, but a string such
-#    as "1.5" returns fractional_quantity instead of invalid_quantity.
-# 8. validation_error has no native equivalent because native expressions do not
-#    raise per-row Python exceptions.
-#
-# Recommended path:
-# - If exact reason-for-reason parity is required, implement a Java/Scala UDF
-#   with Jackson STRICT_DUPLICATE_DETECTION, explicit JSON token-type checks and
-#   java.time parsing. Register it with spark.udf.registerJavaFunction and add
-#   the jar to Dockerfile.spark. It still runs per row but avoids Py4J and Python
-#   worker serialization.
-# - If approximate parity is acceptable, keep this native path and add a parity
-#   test that compares classify_payload() with this expression over
-#   producer/app.py ALL_INVALID_PATTERNS plus edge cases.
-# - Spark 4.0 adds is_valid_utf8/try_parse_json/variant, which helps with UTF-8
-#   and JSON validity but does not fully solve scalar-type coercion.
-# - This path parses JSON up to three times per row (object in build_stream, keys
-#   and array here). If profiling shows this matters, parse once in a JVM UDF.
-
 
 def _non_finite(column: F.Column) -> F.Column:
     return column.isNotNull() & (
@@ -306,7 +332,7 @@ def _non_finite(column: F.Column) -> F.Column:
 
 def add_reject_reason_native(
     df,
-    now_epoch: int,
+    fallback_now_epoch: int,
     max_future_minutes: int = EVENT_TS_MAX_FUTURE_MINUTES,
     max_age_days: int = EVENT_TS_MAX_AGE_DAYS,
 ):
@@ -327,6 +353,24 @@ def add_reject_reason_native(
     total_amount = F.col("total_amount")
     event_ts = F.col("event_ts")
     event_ts_raw = F.col("event_ts_raw")
+    kafka_timestamp = F.col("kafka_timestamp")
+
+    schema_version = F.col("schema_version")
+    session_id = F.col("session_id")
+    order_id = F.col("order_id")
+    customer_segment = F.col("customer_segment")
+    country = F.col("country")
+    region = F.col("region")
+    product_brand = F.col("product_brand")
+    discount_amount = F.col("discount_amount")
+    tax_amount = F.col("tax_amount")
+    shipping_amount = F.col("shipping_amount")
+    currency = F.col("currency")
+    channel = F.col("channel")
+    device_type = F.col("device_type")
+    payment_method = F.col("payment_method")
+    original_order_id = F.col("original_order_id")
+    refund_amount = F.col("refund_amount")
 
     keys = F.json_object_keys(raw_payload)
     trimmed = F.regexp_replace(raw_payload, r"^\s+|\s+$", "")
@@ -349,13 +393,32 @@ def add_reject_reason_native(
         )
     )
 
-    now = F.lit(datetime.fromtimestamp(now_epoch, tz=timezone.utc))
-    future_limit = now + F.expr(f"INTERVAL {int(max_future_minutes)} MINUTES")
-    age_limit = now - F.expr(f"INTERVAL {int(max_age_days)} DAYS")
+    # Validation must be replay-stable. Kafka's record timestamp is the time
+    # source here; the batch clock is only a fallback for records that have no
+    # usable broker timestamp. current_timestamp() would change on replay and
+    # could move the same event between events and events_rejected.
+    fallback_now = F.lit(
+        datetime.fromtimestamp(fallback_now_epoch, tz=timezone.utc)
+    )
+    validation_now = F.when(
+    kafka_timestamp.isNotNull()
+    & (kafka_timestamp >= F.lit(datetime(1970, 1, 1, tzinfo=timezone.utc))),
+    kafka_timestamp,
+    ).otherwise(fallback_now)
+    
+    future_limit = validation_now + F.expr(
+        f"INTERVAL {int(max_future_minutes)} MINUTES"
+    )
+    age_limit = validation_now - F.expr(f"INTERVAL {int(max_age_days)} DAYS")
 
-    required_keys = F.array(*[F.lit(field) for field in REQUIRED_FIELDS])
+    is_v2 = F.coalesce(schema_version, F.lit(1)) >= F.lit(2)
+    base_required = F.array(*[F.lit(field) for field in BASE_REQUIRED_FIELDS])
+    v2_required = F.array(*[F.lit(field) for field in V2_REQUIRED_FIELDS])
+    v2_allowed = F.array(*[F.lit(field) for field in V2_ALLOWED_FIELDS])
+    required_keys = F.when(is_v2, v2_required).otherwise(base_required)
+    allowed_keys = F.when(is_v2, v2_allowed).otherwise(base_required)
     missing_keys = F.array_except(required_keys, keys)
-    extra_keys = F.array_except(keys, required_keys)
+    extra_keys = F.array_except(keys, allowed_keys)
 
     checks: list[tuple[F.Column, str]] = []
 
@@ -389,6 +452,12 @@ def add_reject_reason_native(
         "invalid_json",
     )
     add(object_ok & (F.size(keys) == 0), "empty_json_object")
+
+    # Schema version
+    add(
+        schema_version.isNotNull() & ~schema_version.isin(1, 2),
+        "invalid_schema_version",
+    )
 
     # Missing / extra fields
     add(object_ok & F.array_contains(missing_keys, "event_id"), "missing_event_id")
@@ -461,19 +530,101 @@ def add_reject_reason_native(
     add(_non_finite(unit_price), "non_finite_unit_price")
     add(unit_price <= 0, "non_positive_unit_price")
 
+    # v2 required string fields
+    add(is_v2 & (session_id.isNull() | (F.length(session_id) == 0)), "invalid_session_id")
+    add(is_v2 & (order_id.isNull() | (F.length(order_id) == 0)), "invalid_order_id")
+    add(
+        is_v2 & (customer_segment.isNull() | (F.length(customer_segment) == 0)),
+        "invalid_customer_segment",
+    )
+    add(is_v2 & (country.isNull() | (F.length(country) == 0)), "invalid_country")
+    add(is_v2 & (region.isNull() | (F.length(region) == 0)), "invalid_region")
+    add(
+        is_v2 & (product_brand.isNull() | (F.length(product_brand) == 0)),
+        "invalid_product_brand",
+    )
+    add(is_v2 & (currency.isNull() | (F.length(currency) == 0)), "invalid_currency")
+    add(is_v2 & (channel.isNull() | (F.length(channel) == 0)), "invalid_channel")
+    add(
+        is_v2 & (device_type.isNull() | (F.length(device_type) == 0)),
+        "invalid_device_type",
+    )
+    add(
+        is_v2 & (payment_method.isNull() | (F.length(payment_method) == 0)),
+        "invalid_payment_method",
+    )
+
+    add(
+        is_v2
+        & customer_segment.isNotNull()
+        & ~customer_segment.isin(*ALLOWED_CUSTOMER_SEGMENTS),
+        "unknown_customer_segment",
+    )
+    add(
+        is_v2 & currency.isNotNull() & ~currency.isin(*ALLOWED_CURRENCIES),
+        "unknown_currency",
+    )
+    add(
+        is_v2 & channel.isNotNull() & ~channel.isin(*ALLOWED_CHANNELS),
+        "unknown_channel",
+    )
+    add(
+        is_v2 & device_type.isNotNull() & ~device_type.isin(*ALLOWED_DEVICE_TYPES),
+        "unknown_device_type",
+    )
+    add(
+        is_v2
+        & payment_method.isNotNull()
+        & ~payment_method.isin(*ALLOWED_PAYMENT_METHODS),
+        "unknown_payment_method",
+    )
+
+    # v2 money fields
+    add(is_v2 & discount_amount.isNull(), "invalid_discount_amount")
+    add(is_v2 & _non_finite(discount_amount), "non_finite_discount_amount")
+    add(is_v2 & (discount_amount < 0), "negative_discount_amount")
+    add(is_v2 & tax_amount.isNull(), "invalid_tax_amount")
+    add(is_v2 & _non_finite(tax_amount), "non_finite_tax_amount")
+    add(is_v2 & (tax_amount < 0), "negative_tax_amount")
+    add(is_v2 & shipping_amount.isNull(), "invalid_shipping_amount")
+    add(is_v2 & _non_finite(shipping_amount), "non_finite_shipping_amount")
+    add(is_v2 & (shipping_amount < 0), "negative_shipping_amount")
+
     # total_amount
     add(total_amount.isNull(), "invalid_total_amount")
     add(_non_finite(total_amount), "non_finite_total_amount")
     add(total_amount <= 0, "non_positive_total_amount")
+
+    v1_expected_total = F.round(quantity * unit_price, 2)
+    v2_expected_total = F.round(
+        quantity * unit_price - discount_amount + tax_amount + shipping_amount,
+        2,
+    )
+    expected_total = F.when(is_v2, v2_expected_total).otherwise(v1_expected_total)
     add(
         quantity.isNotNull()
         & unit_price.isNotNull()
         & total_amount.isNotNull()
-        & (
-            F.abs(total_amount - F.round(quantity * unit_price, 2))
-            > TOTAL_AMOUNT_TOLERANCE
-        ),
+        & (F.abs(total_amount - expected_total) > F.lit(TOTAL_AMOUNT_TOLERANCE)),
         "inconsistent_total_amount",
+    )
+
+    # refunds
+    is_refund = is_v2 & (event_type == F.lit("refund"))
+    add(
+        is_refund
+        & (original_order_id.isNull() | (F.length(original_order_id) == 0)),
+        "invalid_original_order_id",
+    )
+    add(is_refund & refund_amount.isNull(), "invalid_refund_amount")
+    add(is_refund & _non_finite(refund_amount), "non_finite_refund_amount")
+    add(is_refund & (refund_amount <= 0), "non_positive_refund_amount")
+    add(
+        is_refund
+        & refund_amount.isNotNull()
+        & total_amount.isNotNull()
+        & (F.abs(refund_amount - total_amount) > F.lit(TOTAL_AMOUNT_TOLERANCE)),
+        "inconsistent_refund_amount",
     )
 
     # event_ts
@@ -508,6 +659,20 @@ def add_reject_reason_native(
     return df.withColumn("reject_reason", reason)
 
 
+def ensure_table_columns(
+    spark: SparkSession,
+    table: str,
+    columns: list[tuple[str, str]],
+) -> None:
+    existing = set(spark.table(table).columns)
+    missing = [(name, dtype) for name, dtype in columns if name not in existing]
+    if not missing:
+        return
+    ddl = ", ".join(f"{name} {dtype}" for name, dtype in missing)
+    logger.info("Adding columns to %s: %s", table, ", ".join(name for name, _ in missing))
+    spark.sql(f"ALTER TABLE {table} ADD COLUMNS ({ddl})")
+
+
 def ensure_target_table(spark: SparkSession) -> None:
     logger.info("Ensuring namespace and Iceberg tables exist")
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}")
@@ -531,7 +696,27 @@ def ensure_target_table(spark: SparkSession) -> None:
             kafka_offset BIGINT,
             kafka_timestamp TIMESTAMP,
             ingest_ts TIMESTAMP,
-            raw_payload STRING
+            raw_payload STRING,
+            schema_version INT,
+            session_id STRING,
+            order_id STRING,
+            customer_segment STRING,
+            country STRING,
+            region STRING,
+            product_brand STRING,
+            discount_amount DOUBLE,
+            tax_amount DOUBLE,
+            shipping_amount DOUBLE,
+            currency STRING,
+            channel STRING,
+            device_type STRING,
+            campaign_id STRING,
+            promo_code STRING,
+            payment_method STRING,
+            payment_status STRING,
+            original_order_id STRING,
+            refund_amount DOUBLE,
+            return_reason STRING
         )
         USING iceberg
         PARTITIONED BY (days(event_ts))
@@ -544,10 +729,12 @@ def ensure_target_table(spark: SparkSession) -> None:
             'write.distribution-mode'='hash',
             'write.delete.mode'='merge-on-read',
             'write.update.mode'='merge-on-read',
-            'write.merge.mode'='merge-on-read'
+            'write.merge.mode'='merge-on-read',
+            'write.spark.fanout.enabled'='true'
         )
         """
     )
+    ensure_table_columns(spark, FULL_TABLE_NAME, V2_COLUMN_DDL)
     spark.sql(
         f"""
         CREATE TABLE IF NOT EXISTS {FULL_RAW_TABLE} (
@@ -561,12 +748,26 @@ def ensure_target_table(spark: SparkSession) -> None:
             batch_id        BIGINT
         )
         USING iceberg
-        PARTITIONED BY (days(ingest_ts))
+        PARTITIONED BY (days(kafka_timestamp))
         TBLPROPERTIES (
             'format-version'='2',
             'gc.enabled'='true',
+            'write.format.default'='parquet',
             'write.parquet.compression-codec'='zstd',
-            'write.distribution-mode'='hash'
+            'write.delete.mode'='merge-on-read',
+            'write.update.mode'='merge-on-read',
+            'write.merge.mode'='merge-on-read'
+        )
+        """
+    )
+    spark.sql(
+        f"""
+        CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
+            reject_reason   STRING,
+            kafka_topic     STRING,
+            'write.delete.mode'='merge-on-read',
+            'write.update.mode'='merge-on-read',
+            'write.merge.mode'='merge-on-read'
         )
         """
     )
@@ -584,30 +785,39 @@ def ensure_target_table(spark: SparkSession) -> None:
             batch_id        BIGINT
         )
         USING iceberg
-        PARTITIONED BY (days(rejected_ts))
+        PARTITIONED BY (days(kafka_timestamp))
         TBLPROPERTIES (
             'format-version'='2',
             'gc.enabled'='true',
-            'write.parquet.compression-codec'='zstd'
+            'write.format.default'='parquet',
+            'write.parquet.compression-codec'='zstd',
+            'write.target-file-size-bytes'='134217728',
+            'write.distribution-mode'='hash',
+            'write.delete.mode'='merge-on-read',
+            'write.update.mode'='merge-on-read',
+            'write.merge.mode'='merge-on-read'
         )
+
         """
     )
-    # Nessie sets gc.enabled=false as a catalog default. This demo does not
-    # rely on old Nessie history and needs Iceberg's expire/orphan procedures,
-    # so opt in explicitly on existing tables as well as newly created ones.
-    for table_name in (FULL_TABLE_NAME, FULL_RAW_TABLE, REJECTED_TABLE):
-        row = spark.sql(f"SHOW TBLPROPERTIES {table_name} ('gc.enabled')").first()
-        if row is None or row["value"] != "true":
-            spark.sql(
-                f"ALTER TABLE {table_name} SET TBLPROPERTIES ('gc.enabled'='true')"
-            )
+
 
 
 # --------------------------------------------------------------------------- #
 # Batch processing
 # --------------------------------------------------------------------------- #
 def write_bronze(batch_df, batch_id: int) -> None:
-    """Persist every Kafka record before validation, keyed by Kafka coordinates."""
+    """Persist every Kafka record before validation, keyed by Kafka coordinates.
+
+    Kafka coordinates are the identity of a record. The kafka_timestamp bounds
+    are only there so Iceberg can prune day partitions; they come from record
+    metadata, so a replayed batch produces the same bounds and finds the rows
+    it wrote the first time. ingest_ts is intentionally not part of the key:
+    it is current_timestamp() at read time and therefore changes on replay.
+    """
+    session = batch_df.sparkSession
+    view = f"bronze_batch_{batch_id}"
+    
     out = batch_df.select(
         "kafka_topic",
         "kafka_key",
@@ -617,82 +827,156 @@ def write_bronze(batch_df, batch_id: int) -> None:
         "raw_value",
         "ingest_ts",
         F.lit(batch_id).cast("bigint").alias("batch_id"),
-    ).persist()
+    ).dropDuplicates(["kafka_topic","kafka_partition","kafka_offset"]).persist()
 
-    session = out.sparkSession
-    view = f"bronze_batch_{batch_id}"
-    
+    insert_columns = """
+        kafka_topic, kafka_key, kafka_partition, kafka_offset,
+        kafka_timestamp, raw_value, ingest_ts, batch_id
+    """
+    insert_values = """
+        s.kafka_topic, s.kafka_key, s.kafka_partition, s.kafka_offset,
+        s.kafka_timestamp, s.raw_value, s.ingest_ts, s.batch_id
+    """
+
     try:
-        view_created = False
+        # Half-open day range covering every record in this batch. Same batch
+        # on retry => same kafka_timestamp values => same bounds.
+        bounds = out.agg(
+            F.date_trunc("day", F.min("kafka_timestamp")).alias("lo"),
+            (
+                F.date_trunc("day", F.max("kafka_timestamp"))
+                + F.expr("INTERVAL 1 DAY")
+            ).alias("hi"),
+        ).first()
+
         out.createOrReplaceTempView(view)
-        view_created=True
-        session.sql(
-            f"""
-            MERGE INTO {FULL_RAW_TABLE} AS t
-            USING {view} AS s
-            ON  t.kafka_topic     = s.kafka_topic
-            AND t.kafka_partition = s.kafka_partition
-            AND t.kafka_offset    = s.kafka_offset
-            AND t.ingest_ts >= s.ingest_ts - INTERVAL 2 DAYS
-            WHEN NOT MATCHED THEN INSERT *
-            """
-        )
-    except Exception as e:
-        logger.exception("Failed to merge batch %s: %s", batch_id, str(e))
-        raise 
+
+        if bounds is None or bounds["lo"] is None or bounds["hi"] is None:
+            # Defensive fallback: no usable Kafka timestamp means no bound to
+            # prune with. Spark normally maps NO_TIMESTAMP to -1 ms rather than
+            # null, so this should be unreachable. Still correct, just slower.
+            session.sql(
+                f"""
+                MERGE INTO {FULL_RAW_TABLE} AS t
+                USING {view} AS s
+                ON  t.kafka_topic     = s.kafka_topic
+                AND t.kafka_partition = s.kafka_partition
+                AND t.kafka_offset    = s.kafka_offset
+                WHEN NOT MATCHED THEN
+                ON  t.kafka_topic     = s.kafka_topic
+                AND t.kafka_partition = s.kafka_partition
+                AND t.kafka_offset    = s.kafka_offset
+                AND t.kafka_timestamp >= ?
+                AND t.kafka_timestamp <  ?
+                WHEN NOT MATCHED THEN
+                    INSERT ({insert_columns})
+                    VALUES ({insert_values})
+                """,
+                [F.lit(bounds["lo"]), F.lit(bounds["hi"])],
+            )
+    except Exception:
+        logger.exception("Failed to merge bronze batch %s", batch_id)
+        raise
     finally:
-        if view_created:
-            session.catalog.dropTempView(view)
+        session.catalog.dropTempView(view)
         out.unpersist()
 
 def write_rejected(rejected_df, batch_id: int) -> None:
-    """Idempotent write to the dead-letter table (dedupe on Kafka coordinates)."""
-    if rejected_df.isEmpty():
-        logger.info("Nothing to be rejected is batch %s",batch_id)
-        return
-    
-    else:
-        try:
-            out = rejected_df.select(
-                "reject_reason",
-                "kafka_topic",
-                "kafka_key",
-                "kafka_partition",
-                "kafka_offset",
-                "kafka_timestamp",
-                "raw_payload",
-                F.current_timestamp().alias("rejected_ts"),
-                F.lit(batch_id).cast("bigint").alias("batch_id"),
-            )
+    """Idempotent write to the dead-letter table (dedupe on Kafka coordinates).
 
+    The Kafka coordinates are the identity of a record; the day bounds on
+    kafka_timestamp are only there so Iceberg can prune partitions. They are
+    computed from the record metadata, not from current_timestamp(), so a
+    replayed batch produces the same bounds and finds the rows it wrote the
+    first time.
+    """
+    session = rejected_df.sparkSession
+    view = f"rejected_batch_{batch_id}"
 
-            session = out.sparkSession  # the batch's cloned session, where the view lives
-            view = f"rejected_batch_{batch_id}"
-            out.createOrReplaceTempView(view)
-            try:
-                session.sql(
-                    f"""
-                    MERGE INTO {REJECTED_TABLE} AS t
-                    USING {view} AS s
-                    ON  t.kafka_topic     = s.kafka_topic
-                    AND t.kafka_partition = s.kafka_partition
-                    AND t.kafka_offset    = s.kafka_offset
-                    AND t.rejected_ts >= s.rejected_ts - INTERVAL 2 DAYS
-                    WHEN NOT MATCHED THEN INSERT *
-                    """
-                )
-            finally:
-                session.catalog.dropTempView(view)
-        except Exception:
-            logger.exception(
-                "Merging rejected data has failed on batch %s",
-                batch_id,
+    out = rejected_df.select(
+        "reject_reason",
+        "kafka_topic",
+        "kafka_key",
+        "kafka_partition",
+        "kafka_offset",
+        "kafka_timestamp",
+        "raw_payload",
+        F.current_timestamp().alias("rejected_ts"),
+        F.lit(batch_id).cast("bigint").alias("batch_id"),
+    ).persist()
+
+    insert_columns = """
+        reject_reason, kafka_topic, kafka_key, kafka_partition, kafka_offset,
+        kafka_timestamp, raw_payload, rejected_ts, batch_id
+    """
+    insert_values = """
+        s.reject_reason, s.kafka_topic, s.kafka_key, s.kafka_partition,
+        s.kafka_offset, s.kafka_timestamp, s.raw_payload, s.rejected_ts, s.batch_id
+    """
+
+    try:
+        if out.isEmpty():
+            logger.info("Nothing to be rejected in batch %s", batch_id)
+            return
+
+        # Half-open day range covering every record in this batch. Same batch
+        # on retry => same kafka_timestamp values => same bounds.
+        bounds = out.agg(
+            F.date_trunc("day", F.min("kafka_timestamp")).alias("lo"),
+            (
+                F.date_trunc("day", F.max("kafka_timestamp"))
+                + F.expr("INTERVAL 1 DAY")
+            ).alias("hi"),
+        ).first()
+
+        out.createOrReplaceTempView(view)
+
+        if bounds is None or bounds["lo"] is None or bounds["hi"] is None:
+            # Defensive fallback: no usable Kafka timestamp means no bound to
+            # prune with. Spark normally maps NO_TIMESTAMP to -1 ms rather than
+            # null, so this should be unreachable. Still correct, just slower.
+            session.sql(
+                f"""
+                MERGE INTO {REJECTED_TABLE} AS t
+                USING {view} AS s
+                ON  t.kafka_topic     = s.kafka_topic
+                AND t.kafka_partition = s.kafka_partition
+                AND t.kafka_offset    = s.kafka_offset
+                WHEN NOT MATCHED THEN
+                    INSERT ({insert_columns})
+                    VALUES ({insert_values})
+                """
             )
-            raise
+        else:
+            session.sql(
+                f"""
+                MERGE INTO {REJECTED_TABLE} AS t
+                USING {view} AS s
+                ON  t.kafka_topic     = s.kafka_topic
+                AND t.kafka_partition = s.kafka_partition
+                AND t.kafka_offset    = s.kafka_offset
+                AND t.kafka_timestamp >= ?
+                AND t.kafka_timestamp <  ?
+                WHEN NOT MATCHED THEN
+                    INSERT ({insert_columns})
+                    VALUES ({insert_values})
+                """,
+                [F.lit(bounds["lo"]), F.lit(bounds["hi"])],
+            )
+    except Exception:
+        logger.exception(
+            "Merging rejected data has failed on batch %s",
+            batch_id,
+        )
+        raise
+    finally:
+        session.catalog.dropTempView(view)
+        out.unpersist()
 
 def ingest_batch(batch_df, batch_id: int) -> None:
     batch_df = batch_df.persist()  # one Kafka read instead of several
     session = batch_df.sparkSession
+    classified = None
     try:
         if batch_df.isEmpty():
             logger.info("Batch %s is empty, skipping", batch_id)
@@ -700,11 +984,11 @@ def ingest_batch(batch_df, batch_id: int) -> None:
 
         write_bronze(batch_df, batch_id)
 
-        now_epoch = int(time.time()) # NOTE: time of rejection for further analysis if system went haywire
+        fallback_now_epoch = int(time.time())
 
         classified = add_reject_reason_native(
             batch_df,
-            now_epoch=now_epoch,
+            fallback_now_epoch=fallback_now_epoch,
             max_future_minutes=EVENT_TS_MAX_FUTURE_MINUTES,
             max_age_days=EVENT_TS_MAX_AGE_DAYS,
         )
@@ -716,69 +1000,88 @@ def ingest_batch(batch_df, batch_id: int) -> None:
              F.col("kafka_partition").desc_nulls_last(),
              F.col("kafka_offset").desc_nulls_last(),  # deterministic tie-breaker
         )
-        classified = classified.withColumn(
-            "_duplicate_rn", F.row_number().over(duplicate_window)
-        ).withColumn(
+        classified = (
+            classified.withColumn(
+                "_duplicate_rn", F.row_number().over(duplicate_window)
+            ).withColumn(
             "reject_reason",
-            F.when(
-                F.col("reject_reason").isNull() & (F.col("_duplicate_rn") > 1),
-                "duplicate_event_id",
-            ).otherwise(F.col("reject_reason")),
+            F.when(F.col("reject_reason").isNull() & F.col("event_id").isNull(), "missing_event_id")
+            .when(F.col("reject_reason").isNull() & (F.col("_duplicate_rn") > 1), "duplicate_event_id")
+            .when(F.col("reject_reason").isNull() & F.col("event_ts").isNull(), "unparseable_event_ts")
+            .otherwise(F.col("reject_reason")),
+        ).withColumn(
+            "is_duplicate",
+            (F.col("_duplicate_rn") > 1) & F.col("event_id").isNotNull(),
         )
-        write_rejected(classified.filter(F.col("reject_reason").isNotNull()), batch_id)
-        valid = classified.filter("reject_reason IS NULL").filter(F.col("event_id").isNotNull())
+            ).persist()
 
+        write_rejected(
+            classified.filter(F.col("reject_reason").isNotNull()),
+            batch_id,
+        )
+        valid = classified.filter("reject_reason IS NULL").filter(
+            F.col("event_id").isNotNull()
+        )
         incoming = valid.select(*TARGET_COLUMNS)
 
-        # Min/max bounds on event_ts so the MERGE only touches nearby partitions
-        tol = MERGE_TOLERANCE_DAYS
-        ###################################################################################
-        ### Here I use a rolling window of 3 Days for any late arriving data and merging, keep in mind that it's already
-        ### deduplicated above, so that's a 1 day ahead (mistyped) or 1 day behind (very late arriving)
-        ###################################################################################
-        bounds_row = (
-            incoming.agg(
-                (F.date_trunc("day", F.min("event_ts")) - F.expr(f"INTERVAL {tol} DAYS")).alias("lo"),
-                (F.date_trunc("day", F.max("event_ts")) + F.expr(f"INTERVAL {tol + 1} DAYS")).alias("hi"),
-            )
-            .first()
-        )
-        
-        if bounds_row is None or bounds_row["lo"] is None or bounds_row["hi"] is None:
+        if incoming.isEmpty():
             logger.info("Batch %s: no valid rows after filtering", batch_id)
             return
-        
-        lo_val = bounds_row["lo"]
-        hi_val = bounds_row["hi"]
-        
+
+        insert_columns = """
+            event_id, producer_id, sequence_number, event_type, customer_id,
+            product_id, product_category, quantity, unit_price, total_amount,
+            event_ts, kafka_key, kafka_topic, kafka_partition, kafka_offset,
+            kafka_timestamp, ingest_ts, raw_payload, schema_version, session_id,
+            order_id, customer_segment, country, region, product_brand,
+            discount_amount, tax_amount, shipping_amount, currency, channel,
+            device_type, campaign_id, promo_code, payment_method,
+            payment_status, original_order_id, refund_amount, return_reason
+        """
+        insert_values = """
+            source.event_id, source.producer_id, source.sequence_number,
+            source.event_type, source.customer_id, source.product_id,
+            source.product_category, source.quantity, source.unit_price,
+            source.total_amount, source.event_ts, source.kafka_key,
+            source.kafka_topic, source.kafka_partition, source.kafka_offset,
+            source.kafka_timestamp, source.ingest_ts, source.raw_payload,
+            source.schema_version, source.session_id, source.order_id,
+            source.customer_segment, source.country, source.region,
+            source.product_brand, source.discount_amount, source.tax_amount,
+            source.shipping_amount, source.currency, source.channel,
+            source.device_type, source.campaign_id, source.promo_code,
+            source.payment_method, source.payment_status,
+            source.original_order_id, source.refund_amount, source.return_reason
+        """
+
         view = f"incoming_events_batch_{batch_id}"
         incoming.createOrReplaceTempView(view)
         try:
+            # NOTE: Here we assume that the most late arriving record is 2 hours for each session before assigning the user
+            # a new session id
+            # NOTE: Here we can do a predicate pushdown on an hour to avoid full table scan each merge
+            # but that can do duplication when we re-run a certain batch, so it's cost we can pay for small to moderate datasets
             session.sql(
                 f"""
                 MERGE INTO {FULL_TABLE_NAME} AS target
                 USING {view} AS source
                 ON  target.event_id = source.event_id
-                AND target.event_ts >= ?
-                AND target.event_ts <  ?
                 WHEN MATCHED AND source.event_ts >= target.event_ts THEN UPDATE SET *
-                WHEN NOT MATCHED THEN INSERT *
-                """,
-                [F.lit(lo_val), F.lit(hi_val)],
-            ) # Positional arguments are supported in spark 3.5.x so i can use it here :)
+                WHEN NOT MATCHED THEN
+                    INSERT ({insert_columns})
+                    VALUES ({insert_values})
+                """
+            )
         finally:
             session.catalog.dropTempView(view)
     finally:
+        if classified is not None:
+            classified.unpersist()
         batch_df.unpersist()
 
 
-# --------------------------------------------------------------------------- #
-# Maintenance (runs inside foreachBatch so it never overlaps a MERGE commit)
-# --------------------------------------------------------------------------- #
 
 
-def process_batch(batch_df, batch_id: int) -> None:
-    ingest_batch(batch_df, batch_id)
 
 def main() -> None:
     admin = wait_for_kafka_admin()
@@ -802,5 +1105,3 @@ def main() -> None:
         spark.stop()
 
 
-if __name__ == "__main__":
-    main()

@@ -2,10 +2,12 @@ import json
 import logging
 import os
 import random
+import sys
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from kafka import KafkaAdminClient, KafkaProducer
@@ -27,8 +29,29 @@ TOPIC_PARTITIONS = int(os.getenv("KAFKA_TOPIC_PARTITIONS", "1"))
 TOPIC_REPLICATION_FACTOR = int(os.getenv("KAFKA_TOPIC_REPLICATION_FACTOR", "1"))
 PRODUCER_ID = os.getenv("PRODUCER_ID", "python-producer")
 
-EVENT_TYPES = ["view", "add_to_cart", "checkout", "purchase"]
-PRODUCT_CATEGORIES = ["books", "electronics", "fashion", "home", "sports"]
+REFERENCE_PATH = os.getenv("REFERENCE_PATH", "")
+_REFERENCE_CANDIDATES = [
+    REFERENCE_PATH,
+    "/opt/reference",
+    str(Path(__file__).resolve().parent.parent / "reference"),
+]
+for _candidate in _REFERENCE_CANDIDATES:
+    if _candidate and (Path(_candidate) / "retail_reference.py").exists():
+        sys.path.insert(0, _candidate)
+        break
+else:
+    raise RuntimeError(
+        "retail_reference.py not found; set REFERENCE_PATH to the reference directory"
+    )
+
+from retail_reference import (  # noqa: E402
+    CAMPAIGNS,
+    CHANNELS,
+    CUSTOMERS,
+    PAYMENT_METHODS,
+    PRODUCTS,
+    RETURN_REASONS,
+)
 
 ALL_INVALID_PATTERNS = [
     "invalid_json",
@@ -97,6 +120,12 @@ ALL_INVALID_PATTERNS = [
     "null_key",
     "empty_key",
     "wrong_key",
+    "missing_session_id",
+    "missing_order_id",
+    "invalid_schema_version",
+    "negative_discount_amount",
+    "unknown_channel",
+    "unknown_payment_method",
 ]
 
 
@@ -150,7 +179,9 @@ def serialize_key(value: Any) -> bytes | None:
     return str(value).encode("utf-8")
 
 
-def serialize_value(value: Any) -> bytes:
+def serialize_value(value: Any) -> bytes | None:
+    if value is None:
+        return None
     if isinstance(value, RawPayload):
         return value.data
     return json.dumps(value).encode("utf-8")
@@ -197,23 +228,121 @@ def build_producer() -> KafkaProducer:
     )
 
 
-def build_event(sequence_number: int) -> dict:
-    quantity = random.randint(1, 5)
-    unit_price = round(random.uniform(10.0, 500.0), 2)
-    total_amount = round(quantity * unit_price, 2)
-    return {
-        "event_id": str(uuid.uuid4()),
-        "producer_id": PRODUCER_ID,
-        "sequence_number": sequence_number,
-        "event_type": random.choice(EVENT_TYPES),
-        "customer_id": random.randint(1000, 9999),
-        "product_id": random.randint(1, 250),
-        "product_category": random.choice(PRODUCT_CATEGORIES),
-        "quantity": quantity,
-        "unit_price": unit_price,
-        "total_amount": total_amount,
-        "event_ts": datetime.now(timezone.utc).isoformat(),
-    }
+class SessionBuilder:
+    """Generate coherent v2 event sequences for a single shopping session."""
+
+    def __init__(self) -> None:
+        self.session: dict[str, Any] | None = None
+
+    def _new_session(self) -> None:
+        customer = random.choice(CUSTOMERS)
+        product = random.choice(PRODUCTS)
+        quantity = random.randint(1, 5)
+        unit_price = round(product["list_price"] * random.uniform(0.9, 1.1), 2)
+        subtotal = round(quantity * unit_price, 2)
+        discount = 0.0
+        if random.random() < 0.25:
+            discount = round(subtotal * random.choice((0.05, 0.10, 0.15)), 2)
+        tax = round((subtotal - discount) * 0.08, 2)
+        shipping = 0.0 if subtotal >= 100 else 5.99
+        total = round(subtotal - discount + tax + shipping, 2)
+        channel = random.choice(CHANNELS)
+        campaign = random.choice(CAMPAIGNS) if random.random() < 0.30 else None
+
+        roll = random.random()
+        if roll < 0.60:
+            steps = ["view", "add_to_cart", "checkout", "purchase"]
+            if random.random() < 0.15:
+                steps.append("refund")
+        elif roll < 0.75:
+            steps = ["view"]
+        elif roll < 0.88:
+            steps = ["view", "add_to_cart"]
+        else:
+            steps = ["view", "add_to_cart", "checkout"]
+
+        self.session = {
+            "customer": customer,
+            "product": product,
+            "quantity": quantity,
+            "unit_price": unit_price,
+            "discount": discount,
+            "tax": tax,
+            "shipping": shipping,
+            "total": total,
+            "channel": channel,
+            "campaign": campaign,
+            "payment_method": random.choice(PAYMENT_METHODS)["payment_method"],
+            "session_id": f"sess-{uuid.uuid4()}",
+            "order_id": f"ord-{uuid.uuid4()}",
+            "steps": steps,
+            "step": 0,
+        }
+
+    def next_event(self, sequence_number: int) -> dict:
+        if self.session is None or self.session["step"] >= len(self.session["steps"]):
+            self._new_session()
+
+        session = self.session
+        event_type = session["steps"][session["step"]]
+        session["step"] += 1
+        customer = session["customer"]
+        product = session["product"]
+        campaign = session["campaign"]
+        is_refund = event_type == "refund"
+
+        if is_refund:
+            discount = session["discount"]
+            tax = session["tax"]
+            shipping = session["shipping"]
+            total = session["total"]
+            refund_amount = total
+            original_order_id = session["order_id"]
+            return_reason = random.choice(RETURN_REASONS)
+            payment_status = "refunded"
+        else:
+            discount = session["discount"]
+            tax = session["tax"]
+            shipping = session["shipping"]
+            total = session["total"]
+            refund_amount = 0.0
+            original_order_id = ""
+            return_reason = ""
+            payment_status = "captured" if event_type == "purchase" else "pending"
+
+        return {
+            "schema_version": 2,
+            "event_id": str(uuid.uuid4()),
+            "producer_id": PRODUCER_ID,
+            "sequence_number": sequence_number,
+            "event_type": event_type,
+            "event_ts": datetime.now(timezone.utc).isoformat(),
+            "session_id": session["session_id"],
+            "order_id": session["order_id"],
+            "customer_id": customer["customer_id"],
+            "customer_segment": customer["customer_segment"],
+            "country": customer["country"],
+            "region": customer["region"],
+            "product_id": product["product_id"],
+            "product_category": product["product_category"],
+            "product_brand": product["product_brand"],
+            "quantity": session["quantity"],
+            "unit_price": session["unit_price"],
+            "discount_amount": discount,
+            "tax_amount": tax,
+            "shipping_amount": shipping,
+            "total_amount": total,
+            "currency": customer["currency"],
+            "channel": session["channel"]["channel"],
+            "device_type": session["channel"]["device_type"],
+            "campaign_id": campaign["campaign_id"] if campaign else "",
+            "promo_code": campaign["promo_code"] if campaign else "",
+            "payment_method": session["payment_method"],
+            "payment_status": payment_status,
+            "original_order_id": original_order_id,
+            "refund_amount": refund_amount,
+            "return_reason": return_reason,
+        }
 
 
 def corrupt_event(
@@ -370,6 +499,18 @@ def corrupt_event(
     elif pattern == "duplicate_event_id":
         if last_event_id is not None:
             payload["event_id"] = last_event_id
+    elif pattern == "missing_session_id":
+        payload.pop("session_id", None)
+    elif pattern == "missing_order_id":
+        payload.pop("order_id", None)
+    elif pattern == "invalid_schema_version":
+        payload["schema_version"] = 99
+    elif pattern == "negative_discount_amount":
+        payload["discount_amount"] = -1.0
+    elif pattern == "unknown_channel":
+        payload["channel"] = "carrier_pigeon"
+    elif pattern == "unknown_payment_method":
+        payload["payment_method"] = "cash"
     elif pattern == "null_key":
         key = None
     elif pattern == "empty_key":
@@ -388,6 +529,7 @@ def main() -> None:
         admin_client.close()
 
     producer = build_producer()
+    session_builder = SessionBuilder()
     sent = 0
     last_event_id: str | None = None
 
@@ -400,7 +542,7 @@ def main() -> None:
 
     try:
         while PRODUCE_LIMIT == 0 or sent < PRODUCE_LIMIT:
-            event = build_event(sent + 1)
+            event = session_builder.next_event(sent + 1)
             payload: Any = event
             event_key: str | None = str(event["customer_id"])
             pattern = "valid"

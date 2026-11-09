@@ -31,6 +31,49 @@ def valid_event() -> dict:
     }
 
 
+def valid_event_v2(event_type: str = "purchase") -> dict:
+    quantity = 2
+    unit_price = 149.99
+    discount = 10.0
+    tax = 24.0
+    shipping = 5.0
+    is_refund = event_type == "refund"
+    total = round(quantity * unit_price - discount + tax + shipping, 2)
+    return {
+        "schema_version": 2,
+        "event_id": "7b8f1f3d-6174-4af0-b1a3-9d30ce3a9f77",
+        "producer_id": "python-producer",
+        "sequence_number": 1,
+        "event_type": event_type,
+        "event_ts": datetime.fromtimestamp(NOW, tz=timezone.utc).isoformat(),
+        "session_id": "sess-123",
+        "order_id": "ord-456",
+        "customer_id": 4321,
+        "customer_segment": "gold",
+        "country": "US",
+        "region": "west",
+        "product_id": 88,
+        "product_category": "electronics",
+        "product_brand": "Acme",
+        "quantity": quantity,
+        "unit_price": unit_price,
+        "discount_amount": discount,
+        "tax_amount": tax,
+        "shipping_amount": shipping,
+        "total_amount": total,
+        "currency": "USD",
+        "channel": "web",
+        "device_type": "desktop",
+        "campaign_id": "cmp-001",
+        "promo_code": "PROMO01",
+        "payment_method": "card",
+        "payment_status": "refunded" if is_refund else "captured",
+        "original_order_id": "ord-456" if is_refund else "",
+        "refund_amount": total if is_refund else 0.0,
+        "return_reason": "damaged" if is_refund else "",
+    }
+
+
 def encode(event: dict) -> bytes:
     return json.dumps(event).encode("utf-8")
 
@@ -309,6 +352,40 @@ class PayloadValidationTest(unittest.TestCase):
         ):
             event[field] = "not-a-number"
         self.assertEqual("invalid_sequence_number", self.classify(encode(event)))
+
+    def test_valid_v2_event_and_refund(self):
+        self.assertIsNone(self.classify(encode(valid_event_v2())))
+        self.assertIsNone(self.classify(encode(valid_event_v2("refund"))))
+
+    def test_v2_required_and_extra_fields(self):
+        missing = valid_event_v2()
+        missing.pop("session_id")
+        self.assertEqual("missing_required_fields", self.classify(encode(missing)))
+        extra = valid_event_v2()
+        extra["unexpected_field"] = 1
+        self.assertEqual("extra_fields", self.classify(encode(extra)))
+
+    def test_v2_money_and_enums(self):
+        bad_total = valid_event_v2()
+        bad_total["total_amount"] = round(bad_total["total_amount"] + 10.0, 2)
+        self.assertEqual("inconsistent_total_amount", self.classify(encode(bad_total)))
+        negative_discount = valid_event_v2()
+        negative_discount["discount_amount"] = -1.0
+        self.assertEqual("negative_discount_amount", self.classify(encode(negative_discount)))
+        unknown_channel = valid_event_v2()
+        unknown_channel["channel"] = "carrier_pigeon"
+        self.assertEqual("unknown_channel", self.classify(encode(unknown_channel)))
+        unknown_payment = valid_event_v2()
+        unknown_payment["payment_method"] = "cash"
+        self.assertEqual("unknown_payment_method", self.classify(encode(unknown_payment)))
+
+    def test_v2_refund_fields(self):
+        refund = valid_event_v2("refund")
+        refund.pop("original_order_id")
+        self.assertEqual("invalid_original_order_id", self.classify(encode(refund)))
+        refund = valid_event_v2("refund")
+        refund["refund_amount"] = 1.0
+        self.assertEqual("inconsistent_refund_amount", self.classify(encode(refund)))
 
     def test_key(self):
         payload = encode(valid_event())

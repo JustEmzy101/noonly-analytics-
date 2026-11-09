@@ -145,6 +145,35 @@ services:
       retries: 3
       start_period: 20s
 
+  spark-worker-3:
+    <<: *spark-image
+    container_name: spark-worker-3
+    environment:
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1G}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-1}
+      SPARK_WORKER_WEBUI_PORT: 8083
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
+    ports:
+      - "${SPARK_WORKER_3_UI_PORT:-8083}:8083"
+    networks:
+      - streaming
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
   python-producer:
     build:
       context: ./producer
@@ -163,7 +192,11 @@ services:
       INVALID_EVENT_RATE: ${INVALID_EVENT_RATE:-0.1}
       INVALID_EVENT_PATTERNS: ${INVALID_EVENT_PATTERNS:-all}
       PRODUCER_RANDOM_SEED: ${PRODUCER_RANDOM_SEED:-}
+      REFERENCE_PATH: ${REFERENCE_PATH:-/opt/reference}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./producer/app.py:/app/app.py:ro
+      - ./reference:/opt/reference:ro
     restart: unless-stopped
     networks:
       - streaming
@@ -193,6 +226,7 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
       KAFKA_TOPIC: ${KAFKA_TOPIC:-events}
       KAFKA_STARTING_OFFSETS: ${KAFKA_STARTING_OFFSETS:-earliest}
+      KAFKA_FAIL_ON_DATA_LOSS: ${KAFKA_FAIL_ON_DATA_LOSS:-true}
       TRIGGER_INTERVAL: ${TRIGGER_INTERVAL:-30 seconds}
       ICEBERG_CATALOG: ${NESSIE_CATALOG:-nessie}
       ICEBERG_NAMESPACE: ${NESSIE_NAMESPACE:-streaming}
@@ -203,7 +237,6 @@ services:
       S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
       CHECKPOINT_LOCATION: ${CHECKPOINT_LOCATION:-s3a://warehouse/_checkpoints/events}
       MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-50000}
-      MERGE_TOLERANCE_DAYS: ${MERGE_TOLERANCE_DAYS:-1}
       EVENT_TS_MAX_FUTURE_MINUTES: ${EVENT_TS_MAX_FUTURE_MINUTES:-5}
       EVENT_TS_MAX_AGE_DAYS: ${EVENT_TS_MAX_AGE_DAYS:-30}
       COMPACT_EVERY_N_BATCHES: ${COMPACT_EVERY_N_BATCHES:-10}
@@ -232,6 +265,56 @@ services:
       - /opt/spark-apps/streaming/kafka_to_iceberg.py
     ports:
       - "${SPARK_DRIVER_UI_PORT:-4040}:4040"
+    restart: unless-stopped
+    networks:
+      - streaming
+
+  spark-gold-builder:
+    <<: *spark-image
+    container_name: spark-gold-builder
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      nessie:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      SPARK_APP_NAME: spark-gold-builder
+      ICEBERG_CATALOG: ${NESSIE_CATALOG:-nessie}
+      ICEBERG_NAMESPACE: ${NESSIE_NAMESPACE:-streaming}
+      ICEBERG_TABLE: ${NESSIE_TABLE:-events}
+      GOLD_NAMESPACE: ${GOLD_NAMESPACE:-gold}
+      GOLD_INTERVAL_SECONDS: ${GOLD_INTERVAL_SECONDS:-300}
+      GOLD_OVERLAP_MINUTES: ${GOLD_OVERLAP_MINUTES:-10}
+      GOLD_RESEED_DIMS: ${GOLD_RESEED_DIMS:-true}
+      GOLD_RUN_ONCE: ${GOLD_RUN_ONCE:-false}
+      REFERENCE_PATH: /opt/spark-apps/reference
+      NESSIE_REF: ${NESSIE_REF:-main}
+      S3_BUCKET: ${S3_BUCKET:-warehouse}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      OUTPUT_SHUFFLE_PARTITIONS: ${OUTPUT_SHUFFLE_PARTITIONS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    volumes:
+      - ./streaming:/opt/spark-apps/streaming
+      - ./reference:/opt/spark-apps/reference:ro
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --deploy-mode
+      - client
+      - --conf
+      - spark.driver.host=spark-gold-builder
+      - --conf
+      - spark.driver.bindAddress=0.0.0.0
+      - /opt/spark-apps/streaming/gold_builder.py
+    ports:
+      - "${SPARK_GOLD_DRIVER_UI_PORT:-4041}:4040"
     restart: unless-stopped
     networks:
       - streaming
