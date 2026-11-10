@@ -820,7 +820,7 @@ def write_bronze(batch_df, batch_id: int) -> None:
         "raw_value",
         "ingest_ts",
         F.lit(batch_id).cast("bigint").alias("batch_id"),
-    ).dropDuplicates(["kafka_topic","kafka_partition","kafka_offset"]).persist()
+    ).persist()
 
     insert_columns = """
         kafka_topic, kafka_key, kafka_partition, kafka_offset,
@@ -1060,20 +1060,17 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         view = f"incoming_events_batch_{batch_id}"
         incoming.createOrReplaceTempView(view)
         try:
-            # NOTE: Here we assume that the most late arriving record is 2 hours for each session before assigning the user
-            # a new session id
-            # NOTE: Here we can do a predicate pushdown on an hour to avoid full table scan each merge
-            # but that can do duplication when we re-run a certain batch, so it's cost we can pay for small to moderate datasets
             session.sql(
                 f"""
                 MERGE INTO {FULL_TABLE_NAME} AS target
                 USING {view} AS source
                 ON  target.event_id = source.event_id
+                AND source.event_ts <= ?
                 WHEN MATCHED AND source.event_ts >= target.event_ts THEN UPDATE SET *
                 WHEN NOT MATCHED THEN
                     INSERT ({insert_columns})
                     VALUES ({insert_values})
-                """
+                """,data_trunc('day',max(source.event_ts)) + 1 DAY
             )
         finally:
             session.catalog.dropTempView(view)
