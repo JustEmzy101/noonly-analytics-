@@ -76,37 +76,6 @@ EVENT_TS_MAX_AGE_DAYS = int(os.getenv("EVENT_TS_MAX_AGE_DAYS", "30"))
 FULL_TABLE_NAME = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"
 FULL_RAW_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_RAW_TABLE}"
 REJECTED_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.events_rejected"
-PROC_TABLE = f"{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"  # for CALL procedures
-PROC_RAW_TABLE = f"{ICEBERG_NAMESPACE}.{ICEBERG_RAW_TABLE}"
-PROC_REJECTED_TABLE = f"{ICEBERG_NAMESPACE}.events_rejected"
-MAINTENANCE_TABLES = (
-    (PROC_TABLE, True),
-    (PROC_RAW_TABLE, False),
-        T.StructField("unit_price", T.DoubleType(), True),
-        T.StructField("total_amount", T.DoubleType(), True),
-        T.StructField("event_ts", T.StringType(), True),
-        T.StructField("schema_version", T.IntegerType(), True),
-        T.StructField("session_id", T.StringType(), True),
-        T.StructField("order_id", T.StringType(), True),
-        T.StructField("customer_segment", T.StringType(), True),
-        T.StructField("country", T.StringType(), True),
-        T.StructField("region", T.StringType(), True),
-        T.StructField("product_brand", T.StringType(), True),
-        T.StructField("discount_amount", T.DoubleType(), True),
-        T.StructField("tax_amount", T.DoubleType(), True),
-        T.StructField("shipping_amount", T.DoubleType(), True),
-        T.StructField("currency", T.StringType(), True),
-        T.StructField("channel", T.StringType(), True),
-        T.StructField("device_type", T.StringType(), True),
-        T.StructField("campaign_id", T.StringType(), True),
-        T.StructField("promo_code", T.StringType(), True),
-        T.StructField("payment_method", T.StringType(), True),
-        T.StructField("payment_status", T.StringType(), True),
-        T.StructField("original_order_id", T.StringType(), False),
-        T.StructField("refund_amount", T.DoubleType(), False),
-        T.StructField("return_reason", T.StringType(), True),
-    ]
-)
 
 JSON_OPTIONS = {
     "allowSingleQuotes": "false",
@@ -169,6 +138,41 @@ V2_COLUMN_DDL = [
     ("return_reason", "STRING"),
 ]
 
+EVENT_SCHEMA = T.StructType(
+    [
+        T.StructField("event_id", T.StringType()),
+        T.StructField("producer_id", T.StringType()),
+        T.StructField("sequence_number", T.IntegerType()),
+        T.StructField("event_type", T.StringType()),
+        T.StructField("customer_id", T.IntegerType()),
+        T.StructField("product_id", T.IntegerType()),
+        T.StructField("product_category", T.StringType()),
+        T.StructField("quantity", T.IntegerType()),
+        T.StructField("unit_price", T.DoubleType()),
+        T.StructField("total_amount", T.DoubleType()),
+        T.StructField("event_ts", T.StringType()),
+        T.StructField("schema_version", T.IntegerType()),
+        T.StructField("session_id", T.StringType()),
+        T.StructField("order_id", T.StringType()),
+        T.StructField("customer_segment", T.StringType()),
+        T.StructField("country", T.StringType()),
+        T.StructField("region", T.StringType()),
+        T.StructField("product_brand", T.StringType()),
+        T.StructField("discount_amount", T.DoubleType()),
+        T.StructField("tax_amount", T.DoubleType()),
+        T.StructField("shipping_amount", T.DoubleType()),
+        T.StructField("currency", T.StringType()),
+        T.StructField("channel", T.StringType()),
+        T.StructField("device_type", T.StringType()),
+        T.StructField("campaign_id", T.StringType()),
+        T.StructField("promo_code", T.StringType()),
+        T.StructField("payment_method", T.StringType()),
+        T.StructField("payment_status", T.StringType()),
+        T.StructField("original_order_id", T.StringType()),
+        T.StructField("refund_amount", T.DoubleType()),
+        T.StructField("return_reason", T.StringType()),
+    ]
+)
 
 # --------------------------------------------------------------------------- #
 # Setup
@@ -761,45 +765,34 @@ def ensure_target_table(spark: SparkSession) -> None:
         """
     )
     spark.sql(
-        f"""
-        CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
-            reject_reason   STRING,
-            kafka_topic     STRING,
-            'write.delete.mode'='merge-on-read',
-            'write.update.mode'='merge-on-read',
-            'write.merge.mode'='merge-on-read'
-        )
-        """
-    )
-    spark.sql(
-        f"""
-        CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
-            reject_reason   STRING,
-            kafka_topic     STRING,
-            kafka_key       STRING,
-            kafka_partition INT,
-            kafka_offset    BIGINT,
-            kafka_timestamp TIMESTAMP,
-            raw_payload     STRING,
-            rejected_ts     TIMESTAMP,
-            batch_id        BIGINT
-        )
-        USING iceberg
-        PARTITIONED BY (days(kafka_timestamp))
-        TBLPROPERTIES (
-            'format-version'='2',
-            'gc.enabled'='true',
-            'write.format.default'='parquet',
-            'write.parquet.compression-codec'='zstd',
-            'write.target-file-size-bytes'='134217728',
-            'write.distribution-mode'='hash',
-            'write.delete.mode'='merge-on-read',
-            'write.update.mode'='merge-on-read',
-            'write.merge.mode'='merge-on-read'
-        )
+            f"""
+            CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
+                reject_reason   STRING,
+                kafka_topic     STRING,
+                kafka_key       STRING,
+                kafka_partition INT,
+                kafka_offset    BIGINT,
+                kafka_timestamp TIMESTAMP,
+                raw_payload     STRING,
+                rejected_ts     TIMESTAMP,
+                batch_id        BIGINT
+            )
+            USING iceberg
+            PARTITIONED BY (days(kafka_timestamp))
+            TBLPROPERTIES (
+                'format-version'='2',
+                'gc.enabled'='true',
+                'write.format.default'='parquet',
+                'write.parquet.compression-codec'='zstd',
+                'write.target-file-size-bytes'='134217728',
+                'write.distribution-mode'='hash',
+                'write.delete.mode'='merge-on-read',
+                'write.update.mode'='merge-on-read',
+                'write.merge.mode'='merge-on-read'
+            )
 
-        """
-    )
+            """
+        )
 
 
 
@@ -855,6 +848,7 @@ def write_bronze(batch_df, batch_id: int) -> None:
             # Defensive fallback: no usable Kafka timestamp means no bound to
             # prune with. Spark normally maps NO_TIMESTAMP to -1 ms rather than
             # null, so this should be unreachable. Still correct, just slower.
+            
             session.sql(
                 f"""
                 MERGE INTO {FULL_RAW_TABLE} AS t
@@ -863,6 +857,15 @@ def write_bronze(batch_df, batch_id: int) -> None:
                 AND t.kafka_partition = s.kafka_partition
                 AND t.kafka_offset    = s.kafka_offset
                 WHEN NOT MATCHED THEN
+                    INSERT ({insert_columns})
+                    VALUES ({insert_values})
+                """
+            )
+        else:
+            session.sql(
+                f"""
+                MERGE INTO {FULL_RAW_TABLE} AS t
+                USING {view} AS s
                 ON  t.kafka_topic     = s.kafka_topic
                 AND t.kafka_partition = s.kafka_partition
                 AND t.kafka_offset    = s.kafka_offset
@@ -1104,4 +1107,5 @@ def main() -> None:
     finally:
         spark.stop()
 
-
+if __name__ == "__main__":
+    main()
