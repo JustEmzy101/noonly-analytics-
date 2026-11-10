@@ -49,9 +49,9 @@ def _env_identifier(name: str, default: str) -> str:
 APP_NAME = os.getenv("SPARK_APP_NAME", "spark-kafka-to-iceberg")
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "events")
-KAFKA_STARTING_OFFSETS = os.getenv("KAFKA_STARTING_OFFSETS", "earliest")
+KAFKA_STARTING_OFFSETS = os.getenv("KAFKA_STARTING_OFFSETS", "latest")
 KAFKA_FAIL_ON_DATA_LOSS = os.getenv(
-    "KAFKA_FAIL_ON_DATA_LOSS", "true"
+    "KAFKA_FAIL_ON_DATA_LOSS", "false"
 ).strip().lower() in {"1", "true", "yes", "on"}
 MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "50000")
 TRIGGER_INTERVAL = os.getenv("TRIGGER_INTERVAL", "30 seconds")
@@ -1065,12 +1065,12 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 MERGE INTO {FULL_TABLE_NAME} AS target
                 USING {view} AS source
                 ON  target.event_id = source.event_id
-                AND source.event_ts <= ?
+                AND source.event_ts <= dateadd(DAY,1,source.event_ts)
                 WHEN MATCHED AND source.event_ts >= target.event_ts THEN UPDATE SET *
                 WHEN NOT MATCHED THEN
                     INSERT ({insert_columns})
                     VALUES ({insert_values})
-                """,data_trunc('day',max(source.event_ts)) + 1 DAY
+                """
             )
         finally:
             session.catalog.dropTempView(view)
