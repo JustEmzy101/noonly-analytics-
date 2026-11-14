@@ -72,6 +72,15 @@ WAIT_FOR_KAFKA_DELAY_SECONDS = int(os.getenv("WAIT_FOR_KAFKA_DELAY_SECONDS", "5"
 
 EVENT_TS_MAX_FUTURE_MINUTES = int(os.getenv("EVENT_TS_MAX_FUTURE_MINUTES", "5"))
 EVENT_TS_MAX_AGE_DAYS = int(os.getenv("EVENT_TS_MAX_AGE_DAYS", "30"))
+SILVER_MERGE_LOOKBACK_DAYS = float(
+    os.getenv("SILVER_MERGE_LOOKBACK_DAYS", "1")
+)
+SILVER_MERGE_FUTURE_TOLERANCE_MINUTES = int(
+    os.getenv(
+        "SILVER_MERGE_FUTURE_TOLERANCE_MINUTES",
+        str(EVENT_TS_MAX_FUTURE_MINUTES),
+    )
+)
 
 FULL_TABLE_NAME = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_TABLE}"
 FULL_RAW_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.{ICEBERG_RAW_TABLE}"
@@ -327,6 +336,18 @@ def build_stream(spark: SparkSession):
         .foreachBatch(ingest_batch)
         .start()
     )
+
+def _sql_timestamp_literal(value: datetime) -> str:
+    """Render a UTC timestamp for a static SQL predicate.
+
+    Spark returns naive datetimes in the session timezone, which is UTC here.
+    Converting only when the value is tz-aware avoids applying the host's local
+    offset to an already-UTC wall clock reading.
+    """
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.strftime("%Y-%m-%d %H:%M:%S.%f")
+
 
 def _non_finite(column: F.Column) -> F.Column:
     return column.isNotNull() & (
@@ -800,27 +821,16 @@ def ensure_target_table(spark: SparkSession) -> None:
 # Batch processing
 # --------------------------------------------------------------------------- #
 def write_bronze(batch_df, batch_id: int) -> None:
-    """Persist every Kafka record before validation, keyed by Kafka coordinates.
+    """Append every Kafka record to the raw audit table before validation.
 
-    Kafka coordinates are the identity of a record. The kafka_timestamp bounds
-    are only there so Iceberg can prune day partitions; they come from record
-    metadata, so a replayed batch produces the same bounds and finds the rows
-    it wrote the first time. ingest_ts is intentionally not part of the key:
-    it is current_timestamp() at read time and therefore changes on replay.
+    The write is append-only: duplicates on Kafka coordinates are collapsed
+    within the batch, but a replayed foreachBatch can append the same offsets
+    again. Cross-replay deduplication is handled by event_id when silver is
+    derived.
     """
     session = batch_df.sparkSession
     view = f"bronze_batch_{batch_id}"
     
-    out = batch_df.select(
-        "kafka_topic",
-        "kafka_key",
-        "kafka_partition",
-        "kafka_offset",
-        "kafka_timestamp",
-        "raw_value",
-        "ingest_ts",
-        F.lit(batch_id).cast("bigint").alias("batch_id"),
-    ).persist()
 
     insert_columns = """
         kafka_topic, kafka_key, kafka_partition, kafka_offset,
@@ -830,68 +840,39 @@ def write_bronze(batch_df, batch_id: int) -> None:
         s.kafka_topic, s.kafka_key, s.kafka_partition, s.kafka_offset,
         s.kafka_timestamp, s.raw_value, s.ingest_ts, s.batch_id
     """
-
+    out = batch_df.withColumn("batch_id", F.lit(batch_id).cast("bigint"))
+    out.createOrReplaceTempView(view)
     try:
-        # Half-open day range covering every record in this batch. Same batch
-        # on retry => same kafka_timestamp values => same bounds.
-        bounds = out.agg(
-            F.date_trunc("day", F.min("kafka_timestamp")).alias("lo"),
-            (
-                F.date_trunc("day", F.max("kafka_timestamp"))
-                + F.expr("INTERVAL 1 DAY")
-            ).alias("hi"),
-        ).first()
-
-        out.createOrReplaceTempView(view)
-
-        if bounds is None or bounds["lo"] is None or bounds["hi"] is None:
-            # Defensive fallback: no usable Kafka timestamp means no bound to
-            # prune with. Spark normally maps NO_TIMESTAMP to -1 ms rather than
-            # null, so this should be unreachable. Still correct, just slower.
-            
-            session.sql(
-                f"""
-                MERGE INTO {FULL_RAW_TABLE} AS t
-                USING {view} AS s
-                ON  t.kafka_topic     = s.kafka_topic
-                AND t.kafka_partition = s.kafka_partition
-                AND t.kafka_offset    = s.kafka_offset
-                WHEN NOT MATCHED THEN
-                    INSERT ({insert_columns})
-                    VALUES ({insert_values})
-                """
-            )
-        else:
-            session.sql(
-                f"""
-                MERGE INTO {FULL_RAW_TABLE} AS t
-                USING {view} AS s
-                ON  t.kafka_topic     = s.kafka_topic
-                AND t.kafka_partition = s.kafka_partition
-                AND t.kafka_offset    = s.kafka_offset
-                AND t.kafka_timestamp >= ?
-                AND t.kafka_timestamp <  ?
-                WHEN NOT MATCHED THEN
-                    INSERT ({insert_columns})
-                    VALUES ({insert_values})
-                """,
-                [F.lit(bounds["lo"]), F.lit(bounds["hi"])],
-            )
+            #NOTE: replaced the merge statement into insert only since we need to know the true state of the parsed_stream
+            # and can later dedupe data across batches moving from bronze to silver
+            # the deduplication here happens only on batch only for network hiccups that can emit the kafka msg twice 
+        session.sql(
+            f"""
+            INSERT INTO {FULL_RAW_TABLE} ({insert_columns})
+            SELECT {insert_values}
+            FROM (
+                SELECT *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY kafka_topic, kafka_partition, kafka_offset 
+                        ORDER BY kafka_timestamp ASC
+                    ) AS rn
+                FROM {view}
+            ) s
+            WHERE s.rn = 1
+            """
+        )
     except Exception:
         logger.exception("Failed to merge bronze batch %s", batch_id)
         raise
     finally:
         session.catalog.dropTempView(view)
-        out.unpersist()
 
 def write_rejected(rejected_df, batch_id: int) -> None:
-    """Idempotent write to the dead-letter table (dedupe on Kafka coordinates).
+    """Append rejected records to the dead-letter table.
 
-    The Kafka coordinates are the identity of a record; the day bounds on
-    kafka_timestamp are only there so Iceberg can prune partitions. They are
-    computed from the record metadata, not from current_timestamp(), so a
-    replayed batch produces the same bounds and finds the rows it wrote the
-    first time.
+    Duplicates on Kafka coordinates are collapsed within the batch. A replayed
+    batch can append the same offsets again, mirroring the append-only bronze
+    table.
     """
     session = rejected_df.sparkSession
     view = f"rejected_batch_{batch_id}"
@@ -906,7 +887,7 @@ def write_rejected(rejected_df, batch_id: int) -> None:
         "raw_payload",
         F.current_timestamp().alias("rejected_ts"),
         F.lit(batch_id).cast("bigint").alias("batch_id"),
-    ).persist()
+    )
 
     insert_columns = """
         reject_reason, kafka_topic, kafka_key, kafka_partition, kafka_offset,
@@ -921,51 +902,28 @@ def write_rejected(rejected_df, batch_id: int) -> None:
         if out.isEmpty():
             logger.info("Nothing to be rejected in batch %s", batch_id)
             return
-
-        # Half-open day range covering every record in this batch. Same batch
-        # on retry => same kafka_timestamp values => same bounds.
-        bounds = out.agg(
-            F.date_trunc("day", F.min("kafka_timestamp")).alias("lo"),
-            (
-                F.date_trunc("day", F.max("kafka_timestamp"))
-                + F.expr("INTERVAL 1 DAY")
-            ).alias("hi"),
-        ).first()
-
         out.createOrReplaceTempView(view)
-
-        if bounds is None or bounds["lo"] is None or bounds["hi"] is None:
-            # Defensive fallback: no usable Kafka timestamp means no bound to
-            # prune with. Spark normally maps NO_TIMESTAMP to -1 ms rather than
-            # null, so this should be unreachable. Still correct, just slower.
-            session.sql(
-                f"""
-                MERGE INTO {REJECTED_TABLE} AS t
-                USING {view} AS s
-                ON  t.kafka_topic     = s.kafka_topic
-                AND t.kafka_partition = s.kafka_partition
-                AND t.kafka_offset    = s.kafka_offset
-                WHEN NOT MATCHED THEN
-                    INSERT ({insert_columns})
-                    VALUES ({insert_values})
-                """
-            )
-        else:
-            session.sql(
-                f"""
-                MERGE INTO {REJECTED_TABLE} AS t
-                USING {view} AS s
-                ON  t.kafka_topic     = s.kafka_topic
-                AND t.kafka_partition = s.kafka_partition
-                AND t.kafka_offset    = s.kafka_offset
-                AND t.kafka_timestamp >= ?
-                AND t.kafka_timestamp <  ?
-                WHEN NOT MATCHED THEN
-                    INSERT ({insert_columns})
-                    VALUES ({insert_values})
-                """,
-                [F.lit(bounds["lo"]), F.lit(bounds["hi"])],
-            )
+        #INFO: Here we append only on the rejected rows " which we filter alot of them before"
+        #TODO: contact "business stakeholders" for consulting on what they prefer to fix the data
+        # like assuming a currency, fill gaps in data with default values.. etc to later 
+        # merge the data on silver layer in a daily batch job
+        session.sql(
+            f"""
+            INSERT INTO {REJECTED_TABLE} ({insert_columns})
+            SELECT {insert_values}
+            FROM (
+                SELECT *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY kafka_topic,
+                                        kafka_partition,
+                                        kafka_offset
+                        ORDER BY rejected_ts ASC
+                    ) AS rn
+                FROM {view}
+            ) AS s
+            WHERE s.rn = 1
+            """
+        )
     except Exception:
         logger.exception(
             "Merging rejected data has failed on batch %s",
@@ -974,12 +932,12 @@ def write_rejected(rejected_df, batch_id: int) -> None:
         raise
     finally:
         session.catalog.dropTempView(view)
-        out.unpersist()
 
 def ingest_batch(batch_df, batch_id: int) -> None:
-    batch_df = batch_df.persist()  # one Kafka read instead of several
+    batch_df = batch_df.persist()
     session = batch_df.sparkSession
     classified = None
+    incoming = None
     try:
         if batch_df.isEmpty():
             logger.info("Batch %s is empty, skipping", batch_id)
@@ -1025,11 +983,26 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         valid = classified.filter("reject_reason IS NULL").filter(
             F.col("event_id").isNotNull()
         )
-        incoming = valid.select(*TARGET_COLUMNS)
+        incoming = valid.select(*TARGET_COLUMNS).persist()
 
-        if incoming.isEmpty():
+        stats = incoming.agg(
+            F.count(F.lit(1)).alias("row_count"),
+            F.max("event_ts").alias("max_ts"),
+        ).first()
+
+        if stats["row_count"] == 0:
             logger.info("Batch %s: no valid rows after filtering", batch_id)
             return
+
+        max_ts = stats["max_ts"]
+        if max_ts is None:
+            logger.warning("Batch %s: no usable event_ts; skipping merge", batch_id)
+            return
+
+        window_start = max_ts - timedelta(days=SILVER_MERGE_LOOKBACK_DAYS)
+        window_end = max_ts + timedelta(
+            minutes=SILVER_MERGE_FUTURE_TOLERANCE_MINUTES
+        )
 
         insert_columns = """
             event_id, producer_id, sequence_number, event_type, customer_id,
@@ -1065,8 +1038,9 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 MERGE INTO {FULL_TABLE_NAME} AS target
                 USING {view} AS source
                 ON  target.event_id = source.event_id
-                AND source.event_ts <= dateadd(DAY,1,source.event_ts)
-                WHEN MATCHED AND source.event_ts >= target.event_ts THEN UPDATE SET *
+                AND target.event_ts >= TIMESTAMP '{_sql_timestamp_literal(window_start)}'
+                AND target.event_ts <= TIMESTAMP '{_sql_timestamp_literal(window_end)}'
+                WHEN MATCHED AND source.event_ts > target.event_ts THEN UPDATE SET *
                 WHEN NOT MATCHED THEN
                     INSERT ({insert_columns})
                     VALUES ({insert_values})
@@ -1077,7 +1051,10 @@ def ingest_batch(batch_df, batch_id: int) -> None:
     finally:
         if classified is not None:
             classified.unpersist()
+        if incoming is not None:
+            incoming.unpersist()
         batch_df.unpersist()
+
 
 
 
