@@ -426,10 +426,10 @@ def add_reject_reason_native(
         datetime.fromtimestamp(fallback_now_epoch, tz=timezone.utc)
     )
     validation_now = F.when(
-    kafka_timestamp.isNotNull()
-    & (kafka_timestamp >= F.lit(datetime(1970, 1, 1, tzinfo=timezone.utc))),
-    kafka_timestamp,
-    ).otherwise(fallback_now)
+        kafka_timestamp.isNotNull()
+        & (kafka_timestamp >= F.lit(datetime(1970, 1, 1, tzinfo=timezone.utc))),
+        kafka_timestamp,
+        ).otherwise(fallback_now)
     
     future_limit = validation_now + F.expr(
         f"INTERVAL {int(max_future_minutes)} MINUTES"
@@ -862,7 +862,7 @@ def write_bronze(batch_df, batch_id: int) -> None:
             """
         )
     except Exception:
-        logger.exception("Failed to merge bronze batch %s", batch_id)
+        logger.exception("Failed to insert bronze batch %s", batch_id)
         raise
     finally:
         session.catalog.dropTempView(view)
@@ -970,11 +970,8 @@ def ingest_batch(batch_df, batch_id: int) -> None:
             .when(F.col("reject_reason").isNull() & (F.col("_duplicate_rn") > 1), "duplicate_event_id")
             .when(F.col("reject_reason").isNull() & F.col("event_ts").isNull(), "unparseable_event_ts")
             .otherwise(F.col("reject_reason")),
-        ).withColumn(
-            "is_duplicate",
-            (F.col("_duplicate_rn") > 1) & F.col("event_id").isNotNull(),
         )
-            ).persist()
+        ).persist()
 
         write_rejected(
             classified.filter(F.col("reject_reason").isNotNull()),
@@ -1040,7 +1037,44 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 ON  target.event_id = source.event_id
                 AND target.event_ts >= TIMESTAMP '{_sql_timestamp_literal(window_start)}'
                 AND target.event_ts <= TIMESTAMP '{_sql_timestamp_literal(window_end)}'
-                WHEN MATCHED AND source.event_ts > target.event_ts THEN UPDATE SET *
+                WHEN MATCHED AND source.event_ts > target.event_ts THEN UPDATE SET 
+                    target.event_id = source.event_id,
+                    target.producer_id = source.producer_id,
+                    target.sequence_number = source.sequence_number,
+                    target.event_type = source.event_type,
+                    target.customer_id = source.customer_id,
+                    target.product_id = source.product_id,
+                    target.product_category = source.product_category,
+                    target.quantity = source.quantity,
+                    target.unit_price = source.unit_price,
+                    target.total_amount = source.total_amount,
+                    target.event_ts = source.event_ts,
+                    target.kafka_key = source.kafka_key,
+                    target.kafka_topic = source.kafka_topic,
+                    target.kafka_partition = source.kafka_partition,
+                    target.kafka_offset = source.kafka_offset,
+                    target.kafka_timestamp = source.kafka_timestamp,
+                    target.raw_payload = source.raw_payload,
+                    target.schema_version = source.schema_version,
+                    target.session_id = source.session_id,
+                    target.order_id = source.order_id,
+                    target.customer_segment = source.customer_segment,
+                    target.country = source.country,
+                    target.region = source.region,
+                    target.product_brand = source.product_brand,
+                    target.discount_amount = source.discount_amount,
+                    target.tax_amount = source.tax_amount,
+                    target.shipping_amount = source.shipping_amount,
+                    target.currency = source.currency,
+                    target.channel = source.channel,
+                    target.device_type = source.device_type,
+                    target.campaign_id = source.campaign_id,
+                    target.promo_code = source.promo_code,
+                    target.payment_method = source.payment_method,
+                    target.payment_status = source.payment_status,
+                    target.original_order_id = source.original_order_id,
+                    target.refund_amount = source.refund_amount,
+                    target.return_reason = source.return_reason
                 WHEN NOT MATCHED THEN
                     INSERT ({insert_columns})
                     VALUES ({insert_values})
