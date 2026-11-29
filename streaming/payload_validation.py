@@ -6,6 +6,7 @@ from typing import Any
 
 
 BASE_REQUIRED_FIELDS = (
+    "schema_version",
     "event_id",
     "producer_id",
     "sequence_number",
@@ -23,7 +24,6 @@ BASE_REQUIRED_FIELDS = (
 REQUIRED_FIELDS = BASE_REQUIRED_FIELDS
 
 V2_REQUIRED_FIELDS = BASE_REQUIRED_FIELDS + (
-    "schema_version",
     "session_id",
     "order_id",
     "customer_segment",
@@ -47,6 +47,16 @@ V2_OPTIONAL_FIELDS = (
     "return_reason",
     "payment_status",
 )
+
+# Refund fields are allowed on v1 as well so refund validation does not depend
+# on the schema version.
+BASE_OPTIONAL_FIELDS = (
+    "original_order_id",
+    "refund_amount",
+    "return_reason",
+    "payment_status",
+)
+BASE_ALLOWED_FIELDS = BASE_REQUIRED_FIELDS + BASE_OPTIONAL_FIELDS
 
 V2_ALLOWED_FIELDS = V2_REQUIRED_FIELDS + V2_OPTIONAL_FIELDS
 
@@ -192,15 +202,21 @@ def _v2_reason(payload: dict[str, Any], is_v2: bool) -> str | None:
         if value is not None and not isinstance(value, str):
             return f"invalid_{field}"
 
-    if payload["event_type"] == "refund":
-        if not _non_empty_string(payload.get("original_order_id")):
-            return "invalid_original_order_id"
-        reason = _money_field_reason(payload, "refund_amount", allow_zero=False)
-        if reason is not None:
-            return reason
-        if abs(payload["refund_amount"] - payload["total_amount"]) > TOTAL_AMOUNT_TOLERANCE:
-            return "inconsistent_refund_amount"
+    return None
 
+
+def _refund_reason(payload: dict[str, Any]) -> str | None:
+    """Validate refund fields for any schema version."""
+    if payload.get("event_type") != "refund":
+        return None
+
+    if not _non_empty_string(payload.get("original_order_id")):
+        return "invalid_original_order_id"
+    reason = _money_field_reason(payload, "refund_amount", allow_zero=False)
+    if reason is not None:
+        return reason
+    if abs(payload["refund_amount"] - payload["total_amount"]) > TOTAL_AMOUNT_TOLERANCE:
+        return "inconsistent_refund_amount"
     return None
 
 
@@ -257,7 +273,7 @@ def classify_payload(
     is_v2 = schema_version == 2
 
     required_fields = V2_REQUIRED_FIELDS if is_v2 else BASE_REQUIRED_FIELDS
-    allowed_fields = V2_ALLOWED_FIELDS if is_v2 else BASE_REQUIRED_FIELDS
+    allowed_fields = V2_ALLOWED_FIELDS if is_v2 else BASE_ALLOWED_FIELDS
     missing = [field for field in required_fields if field not in payload]
     if missing:
         if "event_id" in missing:
@@ -348,6 +364,10 @@ def classify_payload(
     v2_reason = _v2_reason(payload, is_v2)
     if v2_reason is not None:
         return v2_reason
+
+    refund_reason = _refund_reason(payload)
+    if refund_reason is not None:
+        return refund_reason
 
     if is_v2:
         expected_total = round(
