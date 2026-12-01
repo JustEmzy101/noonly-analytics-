@@ -14,7 +14,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 <!-- zen:cols=396,450 -->
 
 ## Overview of why each software got chosen:
-[ All of the below technologies are open-sourced which made a big weight of why I chose them ]
+**All of the below technologies are open-sourced which made a big weight of why I chose them**
 ### Spark:
 - Spark has master/worker architecture which make it highly scalable
 - It has a version on almost every cloud solution so, migration can me a little bit easier
@@ -47,7 +47,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 ### Apache Ranger:
 - You can't let the data out in the wild without provinance and control, That's where Ranger plugs in to control who can access what "it has a validity period too like issueing a one-day access for table for quarter or annual reports so we can avoid revoking it manually"
 - Ranger is a Role-Based Access Control System which been in existence since the Hadoop era so, it's well established "yeah it's old now and most people relies on cloud solution for this like AWS IAM"
-- It can also has Row-Level Control like regional "Stakeholders in Europe only served data for Europe which can help compliance with HIPPA & GDPR and governmental laws of data locality"
+- It can also has Row-Level Control like regional "Stakeholders in Europe only served data for Europe which can help compliance with GDPR and governmental laws of data locality"
 - It has security zones which drastically minimizes blash radius when breaches occures
 - It supports modern Access control systems like LDAP or OAUTH2 which helps connecting everything together
   
@@ -70,6 +70,8 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - The only BI tool i found that supports Low-Refresh dashboard as low as 5 seconds "it works well in streaming dashboards like stocks and breach detection"
 - It can have it's own RBAC control too if we want to make more tighlty controlled system
 
+---
+
 ## Objective:
 1) Track users behavior on e-commerce website
 2) Have a place to land the data untempered from the website through kafka
@@ -77,26 +79,33 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 4) Have a Dead Letter Queue "DLQ" where incorrect data lands in to later re-integerated into the silver layer 
 5) Add business logic to the silver layer to create a gold layer
 
+---
+
 ## Architecture:
-![[noonly_architecture_v4.svg]]
+![System architecture](noonly_architecture_v4.svg)
+
 As the clear layout of the whole architecture shows, the generation part starts with tracking website actions like viewing cart, purchasing a product, file for a refund..etc and it's configured to push the data to a kafka topic inside a kafka broker "in this usecase both the controller and broker lies inside a single container, RAM prices are high atm" → Spark ingest the data from kafka every 30 seconds and split it into 2 route 1) write it as it comes in bronze layer however the data looks messy "that our audit layer were we can refer for problems and re-ingist on failures"
 2) Parse the data, detect some anomolies and transform it if it can be fixed and write it to silver layer, else write to dead letter queue for later ingestion with more robust and null-filling transformation "all writes usually goes to the main branch of nessie" →
 Nessie does its job of tracking the parquet files that form the table and make it ready for reading for later usage.
 The other branch is the serving layer where downstream users can interact with the data using Superset that handle query loads to Trino where trino authenticate the users using TLS v1.2 "I made a local certificate since password authentication can only be used with TLS enabled or have a reverse proxy that terminate TLS and forward unencrypted HTTP request to trino codinator" → Trino asks ranger if the user trying to query the data can access it and to what level for row-level access control → Ranger asks the database for that request and replies with deny/allow access → Trino retrieve the data and push it to Superset so user can see the data 
 
 ### Spark Streaming pipeline design:
-![[spark_flowchart.svg|428]]
+![Spark streaming flow](spark_flowchart.svg)
 This the flowchart where I extensivly focus on replay-ability of the pipeline since we all know how fragile and flaky streaming pipelines tends to be that's why I opted for MERGE INTO write pattern and big enough window "in my opinion at the moment" to merge into without go full rogue and scan the full table every single mini-batch, it's a fine balance that tends to be better the longer the pipeline stays up monitoring its performance
 As shown above, the DLQ table is used as inserts which increases performance but hide duplication that's why the job that will run it for fixes and merges on the main tables has to use a hashing function like xxhash64() that available in spark "quick hash functiong with enough low probability of conflicts" to detect uniqueness and perform the needed transformation upon these unique rows and merge it into the main table **The RAM prices really stops me from making that job too**
-****
+
+---
+
 ### Gold layer pipeline:
-![[gold_layer_builder_flowchart.svg]]
+![Gold layer pipeline](gold_layer_builder_flowchart.svg)
 It works every 5 min to dilver relatively fresh data from silver layer to gold layer and it works using some sanity checks first and moves on deduplication of event from DLQ if found, add business properties to the tables and form aggregate & fact tables 
-****
+
+ ---
+ 
 ### Schema of the database:
-![[schema_ER_diagram.png]]
-![[screenshot-2026-12-01_16-17-59.png]]
+![Schema of the database](gold_layer_tables.png)
+![Schema of the database](schema_ER_diagram.png)
 The above diagrams illustrate how the schema is derived in that project including multiple tables for multiple usage, dimensions for deriving suplmentary data like customer names, address..etc & facts tables that state a fact like a item sold or refund happened or order has been put in and lastly, aggregate tables for our use-cases to have an overview over the business performance like daily sales, product inventory and so on
 **PS: some tables are designed for SCD2 that later to be implemented**
-****
-****
+
+---
