@@ -82,7 +82,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 ---
 
 ## Architecture:
-![System architecture](noonly_architecture_v4.svg)
+![System architecture](docs/img/noonly_architecture_v4.svg)
 
 As the clear layout of the whole architecture shows, the generation part starts with tracking website actions like viewing cart, purchasing a product, file for a refund..etc and it's configured to push the data to a kafka topic inside a kafka broker "in this usecase both the controller and broker lies inside a single container, RAM prices are high atm" → Spark ingest the data from kafka every 30 seconds and split it into 2 route 1) write it as it comes in bronze layer however the data looks messy "that our audit layer were we can refer for problems and re-ingist on failures"
 2) Parse the data, detect some anomolies and transform it if it can be fixed and write it to silver layer, else write to dead letter queue for later ingestion with more robust and null-filling transformation "all writes usually goes to the main branch of nessie" →
@@ -90,21 +90,21 @@ Nessie does its job of tracking the parquet files that form the table and make i
 The other branch is the serving layer where downstream users can interact with the data using Superset that handle query loads to Trino where trino authenticate the users using TLS v1.2 "I made a local certificate since password authentication can only be used with TLS enabled or have a reverse proxy that terminate TLS and forward unencrypted HTTP request to trino codinator" → Trino asks ranger if the user trying to query the data can access it and to what level for row-level access control → Ranger asks the database for that request and replies with deny/allow access → Trino retrieve the data and push it to Superset so user can see the data 
 
 ### Spark Streaming pipeline design:
-![Spark streaming flow](spark_flowchart.svg)
+![Spark streaming flow](docs/img/spark_flowchart.svg)
 This the flowchart where I extensivly focus on replay-ability of the pipeline since we all know how fragile and flaky streaming pipelines tends to be that's why I opted for MERGE INTO write pattern and big enough window "in my opinion at the moment" to merge into without go full rogue and scan the full table every single mini-batch, it's a fine balance that tends to be better the longer the pipeline stays up monitoring its performance
 As shown above, the DLQ table is used as inserts which increases performance but hide duplication that's why the job that will run it for fixes and merges on the main tables has to use a hashing function like xxhash64() that available in spark "quick hash functiong with enough low probability of conflicts" to detect uniqueness and perform the needed transformation upon these unique rows and merge it into the main table **The RAM prices really stops me from making that job too**
 
 ---
 
 ### Gold layer pipeline:
-![Gold layer pipeline](gold_layer_builder_flowchart.svg)
+![Gold layer pipeline](docs/img/gold_layer_builder_flowchart.svg)
 It works every 5 min to dilver relatively fresh data from silver layer to gold layer and it works using some sanity checks first and moves on deduplication of event from DLQ if found, add business properties to the tables and form aggregate & fact tables 
 
  ---
  
 ### Schema of the database:
-![Schema of the database](gold_layer_tables.png)
-![Schema of the database](schema_ER_diagram.png)
+![Schema of the database](docs/img/gold_layer_tables.png)
+![Schema of the database](docs/img/schema_ER_diagram.png)
 The above diagrams illustrate how the schema is derived in that project including multiple tables for multiple usage, dimensions for deriving suplmentary data like customer names, address..etc & facts tables that state a fact like a item sold or refund happened or order has been put in and lastly, aggregate tables for our use-cases to have an overview over the business performance like daily sales, product inventory and so on
 **PS: some tables are designed for SCD2 that later to be implemented**
 
