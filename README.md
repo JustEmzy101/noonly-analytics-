@@ -1,8 +1,12 @@
-# Noonly Site Action-Tracking
-This is a full data infrastructure end-to-end from source to consumtion of downstream users like Data Analysts and AI training data
-
-## 🌐 Why this project even exists?
-This is a chains-free project where I intended not to depend on any cloud solution and the platforms used are all open-sourced software where we are the one admistirate the whole system with all its pros and cons whether the tech debt or the onboarding liability when a new hire don't know each lever do what
+## 🕸️Noonly Retail Site Action-Tracking
+## 💼 Business Context:
+- Noonly is a fictional retail website that started to pick up customers faster than anticipated creating pressure on OLTP
+- Analysts used to query the OLTP directly for analytics workload which resulted in multiple failures
+- Teams started read mirros of the OLTP as separation-of-concerns to support both operation and analytics
+- Analytics suffered from the core design of regular RDBMS increasing the p95 query time as the data kept growing beside the lag of replication which resulted into a solution this repository illustrate
+  
+## 🌐 Engineering philosophy behind the project
+This is a chains-free project where I intended not to depend on any cloud solution and the platforms used are all open-sourced software where we are the one adminster the whole system with all its pros and cons whether the tech debt or the onboarding liability when a new hire don't know each lever do what
 
 ## Pros & Cons of stack choice:
 | Pros                                                                                                                          | Cons                                                                                                        |
@@ -13,13 +17,13 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 | Most of the softwares used are designed for scalability & federation upto Petabytes of data like Spark & Trino                | Onboarding for fresh stakeholders will take time here to mange to know each lever does what                 |
 <!-- zen:cols=396,450 -->
 
-## Overview of why each software got chosen:
+## A Brief overview of why each software got chosen:
 **All of the below technologies are open-sourced which made a big weight of why I chose them**
 ### Spark:
 - Spark has master/worker architecture which make it highly scalable
 - It has a version on almost every cloud solution so, migration can me a little bit easier
 - Well supported in Kubernetes which my intention to run later on
-- supports every major data source/format
+- supports every major data source/format such as parquet,avro or xlsx
 - works well in python and can get better in JAVA especially when using user-defined function "not the best in python due to seriallization overhead"
 - Supports Structured Streaming "which would work in most of streaming usecases" and Batch Processing 
 ### Kafka:
@@ -42,13 +46,13 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - Supports Transactions on multitable with rollbacks, so it can support a OLTP design "take that with a huge grain of salt"
 
 ### Minio:
-- Just a S3-compatible object store "Thanks for Redhat for the mess they made it"
+- Just a S3-compatible object store 
 
 ### Apache Ranger:
 - You can't let the data out in the wild without provinance and control, That's where Ranger plugs in to control who can access what "it has a validity period too like issueing a one-day access for table for quarter or annual reports so we can avoid revoking it manually"
 - Ranger is a Role-Based Access Control System which been in existence since the Hadoop era so, it's well established "yeah it's old now and most people relies on cloud solution for this like AWS IAM"
 - It can also has Row-Level Control like regional "Stakeholders in Europe only served data for Europe which can help compliance with GDPR and governmental laws of data locality"
-- It has security zones which drastically minimizes blash radius when breaches occures
+- It has security zones which drastically minimizes blast radius when breaches occurs
 - It supports modern Access control systems like LDAP or OAUTH2 which helps connecting everything together
   
   #### Apache Solr:
@@ -56,7 +60,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
   - We can use to determine the usage on certain table and the hit rate on it
 
 ### Trino Query Engine:
-- It's a distributed querying engine like spark which it has a major pro, we can connect it to external BI tools like Tablue which avoid having massive clusters for BI tools query engines, BI tool becomes a simple dashboard and hands off the querying part to Trino which is very efficient for open table formats and can scale drastically
+- It's a distributed querying engine like spark which it has a major pro, we can connect it to external BI tools like Tableau which avoid having massive clusters for BI tools query engines, BI tool becomes a simple dashboard and hands off the querying part to Trino which is very efficient for open table formats and can scale drastically
 - It integerates well with Apache Ranger and Nessie Catalog
 - It allows query federation " mixing multiple sources types together in the same query like iceberg table & postgre database"
 - It's designed to be interactive which alot of downstream users tends to interact with the data to explore it
@@ -64,7 +68,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 
 ### Superset:
 - One of the few BI tools that allows handing-off the query engine to be outside of it
-- it supports multiple nodes existenance which can make seperation of concerns exists
+- it supports multiple nodes existenance which can make separation of concerns exists
 - Supports majority of needed analytics workloads and visuals
 - It allows no-code charts which is great for non-technical users "this can bite us later when we have to handle a full table scan on 200M record"
 - The only BI tool i found that supports Low-Refresh dashboard as low as 5 seconds "it works well in streaming dashboards like stocks and breach detection"
@@ -74,11 +78,12 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 
 ## Objective:
 1) Track users behavior on e-commerce website
-2) Have a place to land the data untempered from the website through kafka
-3) Clean as much as possible from bronze layer to silver layer
+2) Have a place to land the data untampered from the website through kafka
+3) Clean & transform as much as possible from bronze layer to silver layer
 4) Have a Dead Letter Queue "DLQ" where incorrect data lands in to later re-integerated into the silver layer 
 5) Add business logic to the silver layer to create a gold layer
-
+6) Provide a sub-minute aggregate analytics that gives quick insights to tune the system such as promos & offers
+7) Aggregate data that gives deeper insights on business performance
 ---
 
 ## Architecture:
@@ -87,7 +92,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 As the clear layout of the whole architecture shows, the generation part starts with tracking website actions like viewing cart, purchasing a product, file for a refund..etc and it's configured to push the data to a kafka topic inside a kafka broker "in this usecase both the controller and broker lies inside a single container, RAM prices are high atm" → Spark ingest the data from kafka every 30 seconds and split it into 2 route 1) write it as it comes in bronze layer however the data looks messy "that our audit layer were we can refer for problems and re-ingist on failures"
 2) Parse the data, detect some anomolies and transform it if it can be fixed and write it to silver layer, else write to dead letter queue for later ingestion with more robust and null-filling transformation "all writes usually goes to the main branch of nessie" →
 Nessie does its job of tracking the parquet files that form the table and make it ready for reading for later usage.
-The other branch is the serving layer where downstream users can interact with the data using Superset that handle query loads to Trino where trino authenticate the users using TLS v1.2 "I made a local certificate since password authentication can only be used with TLS enabled or have a reverse proxy that terminate TLS and forward unencrypted HTTP request to trino codinator" → Trino asks ranger if the user trying to query the data can access it and to what level for row-level access control → Ranger asks the database for that request and replies with deny/allow access → Trino retrieve the data and push it to Superset so user can see the data 
+    The other branch is the serving layer where downstream users can interact with the data using Superset that handle query loads to Trino where Trino authenticate the users over HTTP/S TLS v1.2 "I made a local certificate since password authentication can only be used over TLS enabled or have a reverse proxy that terminate TLS and forward unencrypted HTTP request to trino codinator" → Trino asks ranger **Autherization** if the user trying to query the data can access it and to what level for row-level access control → Ranger asks the database for that request and replies with deny/allow access → Trino retrieve the data and push it to Superset so user can see the data 
 
 ### Spark Streaming pipeline design:
 ![Spark streaming flow](docs/img/spark_flowchart.svg)
@@ -98,14 +103,26 @@ As shown above, the DLQ table is used as inserts which increases performance but
 
 ### Gold layer pipeline:
 ![Gold layer pipeline](docs/img/gold_layer_builder_flowchart.svg)
-It works every 5 min to dilver relatively fresh data from silver layer to gold layer and it works using some sanity checks first and moves on deduplication of event from DLQ if found, add business properties to the tables and form aggregate & fact tables 
+It works every 5 min to deliver relatively fresh data from silver layer to gold layer and it works using some sanity checks first and moves on deduplication of event from DLQ if found, add business properties to the tables and form aggregate & fact tables 
 
  ---
  
 ### Schema of the database:
-![Schema of the database](docs/img/gold_layer_tables.png)
+![Schema of the database](docs/img/arch_diagram_v2.png)
 ![Schema of the database](docs/img/schema_ER_diagram.png)
 The above diagrams illustrate how the schema is derived in that project including multiple tables for multiple usage, dimensions for deriving suplmentary data like customer names, address..etc & facts tables that state a fact like a item sold or refund happened or order has been put in and lastly, aggregate tables for our use-cases to have an overview over the business performance like daily sales, product inventory and so on
-**PS: some tables are designed for SCD2 that later to be implemented**
 
 ---
+# Project Roadmap:
+| Feauture                  | Description                                                                                                | Status    |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------- | --------- |
+| Parsing JSON & Protection | Narrowing the difference between spark & python in parsing JSON format as much as possible                 | ✅ Shipped |
+| Medallion Data Lakehouse  | Bronze/Silver/Gold layers architecture widely used in nowadays businesses                                  | ✅ Shipped |
+| Dynamic Partition Pruning | Merging data into a table doesn't scan the whole table as it grows                                         | ✅ Shipped |
+| Detecting Faulty Rows     | Enforcing data practices like filling NULLs or detecting out-of-bounds values                              | ✅ Shipped |
+| SCD Type 2                | Having a full history of any entity changes and keep non-active history                                    | 🚧 WIP    |
+| Dead Letter Queue MERGE   | Fixing DLQ data as business stakeholders prefer and MERGE it into silver layer                             | ⏳ Pending |
+| Kubernetes Deployment     | Deploying the whole stack on control/worker nodes in Kubernetes                                            | ⏳ Pending |
+| Soda Quality Governance   | Soda tool that can keep values in check and notify us if anything went sideway like null IDs or -ve prices | ⏳ Pending |
+| Secure Kafka connection   | Using HTTP/S over TCP with kafka so data is encrypted in-transit                                           | ⏳ Pending |
+<!-- zen:cols=187,544,104 -->
