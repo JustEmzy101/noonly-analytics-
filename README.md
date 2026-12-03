@@ -1,4 +1,5 @@
-## 🕸️Noonly Retail Site Action-Tracking
+# 🕸️Noonly Retail Site Action-Tracking
+**DISCLAIMER: Noonly is fictional and this is a local demo with self-signed certificates and default demo credentials**
 ## 💼 Business Context:
 - Noonly is a fictional retail website that started to pick up customers faster than anticipated creating pressure on OLTP
 - Analysts used to query the OLTP directly for analytics workload which resulted in multiple failures
@@ -12,7 +13,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 | Pros                                                                                                                          | Cons                                                                                                        |
 | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | Everything is open source so, if the cloud bills goes up from one provider you can pivot to another one and lower egress cost | Technical debt here is huge at first but it get's cheaper by the the time the whole system gets established |
-| It can be more secure than propeitary software as it can be reviewed                                                          | Security can be a double-edged sword as AI agents are scanning everything public trying to find a breach    |
+| It can be more secure than propeitary software as it can be reviewed by security teams                                        | Security can be a double-edged sword as AI agents are scanning everything public trying to find a breach    |
 | Most of the software choices already exists in many cloud providers which can make migration far more easy                    | Managing the infrastructure can get hectic especially for small companies due to man power                  |
 | Most of the softwares used are designed for scalability & federation upto Petabytes of data like Spark & Trino                | Onboarding for fresh stakeholders will take time here to mange to know each lever does what                 |
 <!-- zen:cols=396,450 -->
@@ -46,7 +47,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - Supports Transactions on multitable with rollbacks, so it can support a OLTP design "take that with a huge grain of salt"
 
 ### Minio:
-- Just a S3-compatible object store 
+- Just a S3-compatible object store making swapping to cloud object store easierg 
 
 ### Apache Ranger:
 - You can't let the data out in the wild without provinance and control, That's where Ranger plugs in to control who can access what "it has a validity period too like issueing a one-day access for table for quarter or annual reports so we can avoid revoking it manually"
@@ -113,16 +114,33 @@ It works every 5 min to deliver relatively fresh data from silver layer to gold 
 The above diagrams illustrate how the schema is derived in that project including multiple tables for multiple usage, dimensions for deriving suplmentary data like customer names, address..etc & facts tables that state a fact like a item sold or refund happened or order has been put in and lastly, aggregate tables for our use-cases to have an overview over the business performance like daily sales, product inventory and so on
 
 ---
-# Project Roadmap:
-| Feauture                  | Description                                                                                                | Status    |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------- | --------- |
-| Parsing JSON & Protection | Narrowing the difference between spark & python in parsing JSON format as much as possible                 | ✅ Shipped |
-| Medallion Data Lakehouse  | Bronze/Silver/Gold layers architecture widely used in nowadays businesses                                  | ✅ Shipped |
-| Dynamic Partition Pruning | Merging data into a table doesn't scan the whole table as it grows                                         | ✅ Shipped |
-| Detecting Faulty Rows     | Enforcing data practices like filling NULLs or detecting out-of-bounds values                              | ✅ Shipped |
-| SCD Type 2                | Having a full history of any entity changes and keep non-active history                                    | 🚧 WIP    |
-| Dead Letter Queue MERGE   | Fixing DLQ data as business stakeholders prefer and MERGE it into silver layer                             | ⏳ Pending |
-| Kubernetes Deployment     | Deploying the whole stack on control/worker nodes in Kubernetes                                            | ⏳ Pending |
-| Soda Quality Governance   | Soda tool that can keep values in check and notify us if anything went sideway like null IDs or -ve prices | ⏳ Pending |
-| Secure Kafka connection   | Using HTTP/S over TCP with kafka so data is encrypted in-transit                                           | ⏳ Pending |
+### Project Roadmap:
+| Feauture                              | Description                                                                                                                                                                                                                          | Status    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------- |
+| Parsing JSON & Protection             | Narrowing the difference between spark & python in parsing JSON format as much as possible & protection againest malicious out-of-size messages                                                                                      | ✅ Shipped |
+| Medallion Data Lakehouse              | Bronze/Silver/Gold layers architecture widely used in nowadays businesses                                                                                                                                                            | ✅ Shipped |
+| Dynamic Partition Pruning             | Merging data into a table doesn't scan the whole table as it grows                                                                                                                                                                   | ✅ Shipped |
+| Detecting Faulty Rows                 | Enforcing data practices like filling NULLs or detecting out-of-bounds values                                                                                                                                                        | ✅ Shipped |
+| SCD Type 2                            | Having a full history of any entity changes and keep non-active history                                                                                                                                                              | 🚧 WIP    |
+| Maintenance Job for small files issue | Merge-on-read option is great for structured streaming pipelines but it create "small files problems" which as time passes it slows down read queries, so compression job and re-writes is a must according to the suitable workload | ⏳ Pending |
+| Hide PII data in bronze layer         | After data ingestion from JSON, PII still can be extracted and has to be hashed inside the lakehouse                                                                                                                                 | ⏳ Pending |
+| Dead Letter Queue MERGE               | Fixing DLQ data as business stakeholders prefer and MERGE it into silver layer                                                                                                                                                       | ⏳ Pending |
+| Soda Quality Governance               | Soda tool that can keep values in check and notify us if anything went sideway like null IDs or -ve prices                                                                                                                           | ⏳ Pending |
+| Secure Kafka connection               | Using Kafka's special binary with SSL certification in order to secure transit                                                                                                                                                       | ⏳ Pending |
+| Kubernetes Deployment                 | Deploying the whole stack on control/worker nodes in Kubernetes                                                                                                                                                                      | ⏳ Pending |
 <!-- zen:cols=187,544,104 -->
+# Project Challenges & Suggested Solution:
+## 1) Having sub-minute aggregates
+This got solved by querying the silver layer directly since it's refreshed every 30s and adding additional analytics ontop of it every single refresh "predicate pushdown helps alot each time a query engine hits the catalog for data location beside parquet metadata"
+
+---
+## 2) Enabling TLS in Trino & Ranger for authentication & autherization
+I used a library made by [Filippo Valsorda](https://github.com/filosottile) called [mkcert](https://github.com/filosottile/mkcert) "CMD line tool that helps developers generate locally trusted certificate for localhost access" that issues a local development certificate that can authenticated and injected that certificates in both Trino & Ranger Java TrustStore in order to verify the connection between each other
+
+---
+## 3) Availability in Kafka
+Kafka offers availability by mirroring the broker into 3 which can over failovers quite well in most scenarios "also rack-aware in cloud solutions which make physical fails like electricity issue on a single rack doesn't destroy the whole cluster", This scenario I couldn't proceed with since my local PC doesn't have enough memory for it beside all the other thing running together
+
+---
+## 4) Gold layer builder trigger
+To make the gold layer refresh for the most fresh data I opted for a timer that in an ongoing streaming pipeline that trigger every 5 mins which is not perfect solution for outages and failures but this can be solved with Airflow or Kestra far better
