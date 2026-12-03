@@ -1,13 +1,39 @@
 # 🕸️Noonly Retail Site Action-Tracking
 **DISCLAIMER: Noonly is fictional and this is a local demo with self-signed certificates and default demo credentials**
+
+---
+
+## 📚 Table of Contents
+- [Business Context](#business-context)
+- [Engineering Philosophy](#engineering-philosophy)
+- [Pros & Cons of Stack Choice](#pros-cons)
+- [Technology Choices](#technology-choices)
+- [Objectives](#objectives)
+- [Architecture](#architecture)
+- [Spark Streaming Pipeline](#spark-streaming-pipeline)
+- [Gold Layer Pipeline](#gold-layer-pipeline)
+- [Database Schema](#database-schema)
+- [Project Roadmap](#project-roadmap)
+- [Project Challenges & Solutions](#project-challenges)
+- [Repository Structure](#repository-structure)
+- [License & Contributing](#license-contributing)
+
+---
+
+<a id="business-context"></a>
+
 ## 💼 Business Context:
 - Noonly is a fictional retail website that started to pick up customers faster than anticipated creating pressure on OLTP
 - Analysts used to query the OLTP directly for analytics workload which resulted in multiple failures
 - Teams started read mirros of the OLTP as separation-of-concerns to support both operation and analytics
 - Analytics suffered from the core design of regular RDBMS increasing the p95 query time as the data kept growing beside the lag of replication which resulted into a solution this repository illustrate
   
+<a id="engineering-philosophy"></a>
+
 ## 🌐 Engineering philosophy behind the project
 This is a chains-free project where I intended not to depend on any cloud solution and the platforms used are all open-sourced software where we are the one adminster the whole system with all its pros and cons whether the tech debt or the onboarding liability when a new hire don't know each lever do what
+
+<a id="pros-cons"></a>
 
 ## Pros & Cons of stack choice:
 | Pros                                                                                                                          | Cons                                                                                                        |
@@ -17,6 +43,8 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 | Most of the software choices already exists in many cloud providers which can make migration far more easy                    | Managing the infrastructure can get hectic especially for small companies due to man power                  |
 | Most of the softwares used are designed for scalability & federation upto Petabytes of data like Spark & Trino                | Onboarding for fresh stakeholders will take time here to mange to know each lever does what                 |
 <!-- zen:cols=396,450 -->
+
+<a id="technology-choices"></a>
 
 ## A Brief overview of why each software got chosen:
 **All of the below technologies are open-sourced which made a big weight of why I chose them**
@@ -29,8 +57,8 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - Supports Structured Streaming "which would work in most of streaming usecases" and Batch Processing 
 ### Kafka:
 - Kafka is well established and can perform very well even when scalling to massive clusters
-- We can achieve "Exactly-once semantics" pretty much across the system
-- Highly available due to its innate design like partition mirroring and sharding
+- Idempotent producer and transactions reduce duplicates; end-to-end exactly-once depends on the sink (see Challenges #5)
+- Highly available through partition replication and rack-aware placement
 - Decoupling consumers from producers can allow failure without breaking the whole pipeline and allows replaying history as long as kafka is configured to maintain it
 - Allows connecting multiple pipelines and other platform/frameworks to it which eases down migration from one stack to another and opens up possiblities to other shapes of infrastructure
 
@@ -77,6 +105,8 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 
 ---
 
+<a id="objectives"></a>
+
 ## Objective:
 1) Track users behavior on e-commerce website
 2) Have a place to land the data untampered from the website through kafka
@@ -86,6 +116,8 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 6) Provide a sub-minute aggregate analytics that gives quick insights to tune the system such as promos & offers served directly from silver layer
 7) Aggregate data that gives deeper insights on business performance
 ---
+
+<a id="architecture"></a>
 
 ## Architecture:
 ![System architecture](docs/img/noonly_architecture_v4.svg)
@@ -97,6 +129,8 @@ As the clear layout of the whole architecture shows
 5. Gold job every 5 min → fact/dim/aggregate tables
 6. Serving: Superset → Trino → Ranger (RLS) → Nessie → MinIO → Iceberg
 
+<a id="spark-streaming-pipeline"></a>
+
 ### Spark Streaming pipeline design:
 ![Spark streaming flow](docs/img/spark_flowchart.svg)
 This the flowchart where I extensivly focus on replay-ability of the pipeline since we all know how fragile and flaky streaming pipelines tends to be that's why I opted for MERGE INTO write pattern and big enough window "in my opinion at the moment" to merge into without go full rogue and scan the full table every single mini-batch, it's a fine balance that tends to be better the longer the pipeline stays up monitoring its performance
@@ -104,19 +138,25 @@ As shown above, the DLQ table is used as inserts which increases performance but
 
 ---
 
+<a id="gold-layer-pipeline"></a>
+
 ### Gold layer pipeline:
 ![Gold layer pipeline](docs/img/gold_layer_builder_flowchart.svg)
 It works every 5 min to deliver relatively fresh data from silver layer to gold layer and it works using some sanity checks first and moves on deduplication of event from DLQ if found, add business properties to the tables and form aggregate & fact tables 
 
  ---
  
+<a id="database-schema"></a>
+
 ### Schema of the database:
 ![Schema of the database](docs/img/schema_diagram.png)
 ![Schema of the database](docs/img/schema_ER_diagram.png)
 The above diagrams illustrate how the schema is derived in that project including multiple tables for multiple usage, dimensions for deriving suplmentary data like customer names, address..etc & facts tables that state a fact like a item sold or refund happened or order has been put in and lastly, aggregate tables for our use-cases to have an overview over the business performance like daily sales, product inventory and so on
 
 ---
-### Project Roadmap:
+<a id="project-roadmap"></a>
+
+## Project Roadmap:
 | Feauture                              | Description                                                                                                                                                                                                                          | Status    |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------- |
 | Parsing JSON & Protection             | Narrowing the difference between spark & python in parsing JSON format as much as possible & protection againest malicious out-of-size messages                                                                                      | ✅ Shipped |
@@ -128,26 +168,75 @@ The above diagrams illustrate how the schema is derived in that project includin
 | Hide PII data in bronze layer         | After data ingestion from JSON, PII still can be extracted and has to be hashed inside the lakehouse or saved in restricted table to maintain per-customer analytics                                                                 | ⏳ Pending |
 | Dead Letter Queue MERGE               | Fixing DLQ data as business stakeholders prefer and MERGE it into silver layer                                                                                                                                                       | ⏳ Pending |
 | Soda Quality Governance               | Soda tool that can keep values in check and notify us if anything went sideway like null IDs or -ve prices                                                                                                                           | ⏳ Pending |
-| Secure Kafka connection               | Using Kafka's special binary with SSL certification in order to secure transit                                                                                                                                                       | ⏳ Pending |
+| Secure Kafka connection               | Using Kafka's binary protocol with TLS-encrypted listeners to secure data in transit                                                                                                                                                       | ⏳ Pending |
 | Kubernetes Deployment                 | Deploying the whole stack on control/worker nodes in Kubernetes                                                                                                                                                                      | ⏳ Pending |
 <!-- zen:cols=187,544,104 -->
-# Project Challenges & Suggested Solution:
-### 1) Having sub-minute aggregates
-This got solved by querying the silver layer directly since it's refreshed every 30s and adding additional analytics ontop of it every single refresh "predicate pushdown helps alot each time a query engine hits the catalog for data location beside parquet metadata"
+<a id="project-challenges"></a>
+
+## Project Challenges & Solutions:
+
+### 1) Sub-minute aggregates — ✅ Solved
+Sub-minute reads are served directly from the silver layer, which is refreshed every 30 s, instead of waiting for the 5-minute gold job. Additional analytics run on top of each refresh "predicate pushdown helps a lot each time a query engine hits the catalog for data location beside parquet metadata".
 
 ---
-### 2) Enabling TLS for in-transit encryption between Trino & Ranger for authentication & autherization
-I used a library made by [Filippo Valsorda](https://github.com/filosottile) called [mkcert](https://github.com/filosottile/mkcert) "CMD line tool that helps developers generate locally trusted certificate for localhost access" that issues a local development certificate that can authenticated and injected that certificates in both Trino & Ranger Java TrustStore in order to verify the connection between each other
+
+### 2) TLS in Trino & Ranger — ✅ Solved (local dev)
+TLS encrypts traffic between Trino and Ranger; it is not the authentication or authorization mechanism itself. User authentication stays password-based in Trino, and Ranger enforces authorization. I used [mkcert](https://github.com/filosottile/mkcert) ("command-line tool that helps developers generate locally trusted certificates for localhost access") to issue a local development certificate, then loaded it into the Trino and Ranger Java truststores so each side can verify the other. This is a local-dev setup only: production should use certificates from a real CA and TLS 1.3.
 
 ---
-### 3) Availability in Kafka
-Kafka offers availability by mirroring the broker into 3 which can over failovers quite well in most scenarios "also rack-aware in cloud solutions which make physical fails like electricity issue on a single rack doesn't destroy the whole cluster", This scenario I couldn't proceed with since my local PC doesn't have enough memory for it beside all the other thing running together
-**This demo is running in RF=1 meaning only one broker exists**
+
+### 3) Availability in Kafka — ⏳ Not attempted (hardware)
+In production, Kafka provides availability through a replication factor of 3 and rack-aware placement, so a physical failure (e.g. a rack losing power) does not take down the cluster. The local demo runs a single broker (`replication.factor=1`), and I could not run a 3-broker setup because the machine does not have enough memory for it alongside the rest of the stack.
 
 ---
-### 4) Gold layer builder trigger
-To make the gold layer refresh for the most fresh data I opted for a timer "GOLD_OVERLAP_MINUTES" and "gold_control" table that in an ongoing streaming pipeline that trigger every 5 mins which is not perfect solution for outages and failures but this can be solved with Airflow or Kestra far better
+
+### 4) Gold layer builder trigger — 🚧 Workaround
+The gold layer refreshes on a 5-minute timer inside the running streaming job. That is not a perfect solution for outages and failures; a workflow orchestrator such as Airflow or Kestra would handle retries and backfills far better. For now, reruns are bounded by `GOLD_OVERLAP_MINUTES`, and the `gold.gold_control` table records progress so a restart does not reprocess everything from scratch.
 
 ---
-### 5) Exactly-Once Semantics
-Exactly-once semantics has to be applied in kafka by idempotency where broker dedupes retries from producer using producerID,epoch and sequence paired with MERGE INTO available my Apache Iceberg with enough window to allow late ariving data and Spark checkpoints in a redundant store like cloud buckets will result in what we aim for
+
+### 5) Exactly-once semantics — 🚧 Workaround (effectively-once)
+Kafka's idempotent producer deduplicates retries at the broker using `(producerId, epoch, sequence)`, which prevents duplicate writes caused by retries. On the Spark side, delivery is at-least-once, so end-to-end exactly-once is not automatic. What this pipeline relies on is an idempotent sink: `MERGE INTO` against Iceberg, with a bounded lookback window for late-arriving data, makes replayed batches converge on the same table state — effectively-once rather than strictly exactly-once.
+
+---
+
+<a id="repository-structure"></a>
+
+## Repository Structure:
+
+```
+.
+├── assets/                       # Dockerfiles, docker-compose and MIT license
+├── certs/                        # Local CA, certs and keystores (gitignored)
+├── config/                       # Tailored configuration for each service
+│   ├── ranger/
+│   ├── spark/
+│   ├── superset/
+│   └── trino/
+├── docs/
+│   ├── img/                      # Architecture, pipeline and schema diagrams
+│   └── ranger-policies.sample.json
+├── producer/                     # Synthetic e-commerce event producer
+├── reference/                    # Static retail reference data
+├── scripts/                      # Certificate generation (gen-certs.sh)
+├── streaming/                    # Spark jobs and shared validation logic
+│   ├── kafka_to_iceberg.py       # Kafka -> bronze/silver/DLQ streaming job
+│   ├── gold_builder.py           # Silver -> gold batch job
+│   ├── payload_validation.py     # Payload classification and validation
+│   ├── test_payload_validation.py
+│   └── wap_compat_check.py       # Bronze/silver compatibility check
+├── .env.example                  # Local demo configuration template
+└── README.md
+```
+
+> `certs/` and `.env` are generated locally and are not committed. Container build files and the Compose definition live under `assets/`.
+
+---
+
+<a id="license-contributing"></a>
+
+## License & Contributing:
+
+Released under the [MIT License](assets/LICENSE) © 2026 Marwan Mohamed Zidane.
+
+Issues, ideas and contributions are welcome. If you plan to run or extend the stack, open an issue first so the change can be scoped. This is a local demo: never commit `.env`, `certs/`, or any real customer data, and do not expose the demo ports to the internet.
