@@ -42,7 +42,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - If the catalog supports it, we can rollback after a wrong ingested data which can make work go smoothly "yeah we know it's late data" but we didn't corrupt the whole table and avoid the cleanup phase and just deletes the wrong snapshot of the table and start fresh after fixing the issue
 - It allows different writing behavior according to the usecase, you can re-write the whole file in batching, or can add small files for streaming and collect them on read
 ### Nessie Catalog:
-- An open-sourced project that just released out of incubation in June of 2026 which supports the most beloved feature of git system but in data, the GLORIOUS "BRANCHING" which allows the 2 versions totally different and different users access different table, which make Work-Audit-Publish behavior a walk in the park
+- An open-sourced project which supports the most beloved feature of git system but in data, the GLORIOUS "BRANCHING" which allows the 2 versions totally different and different users access different table, which make Work-Audit-Publish behavior a walk in the park
 - It integerates well between different query engines 
 - Supports Transactions on multitable with rollbacks, so it can support a OLTP design "take that with a huge grain of salt"
 
@@ -83,7 +83,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 3) Clean & transform as much as possible from bronze layer to silver layer
 4) Have a Dead Letter Queue "DLQ" where incorrect data lands in to later re-integerated into the silver layer 
 5) Add business logic to the silver layer to create a gold layer
-6) Provide a sub-minute aggregate analytics that gives quick insights to tune the system such as promos & offers
+6) Provide a sub-minute aggregate analytics that gives quick insights to tune the system such as promos & offers served directly from silver layer
 7) Aggregate data that gives deeper insights on business performance
 ---
 
@@ -125,7 +125,7 @@ The above diagrams illustrate how the schema is derived in that project includin
 | Detecting Faulty Rows                 | Enforcing data practices like filling NULLs or detecting out-of-bounds values                                                                                                                                                        | ✅ Shipped |
 | SCD Type 2                            | Having a full history of any entity changes and keep non-active history                                                                                                                                                              | 🚧 WIP    |
 | Maintenance Job for small files issue | Merge-on-read option is great for structured streaming pipelines but it create "small files problems" which as time passes it slows down read queries, so compression job and re-writes is a must according to the suitable workload | ⏳ Pending |
-| Hide PII data in bronze layer         | After data ingestion from JSON, PII still can be extracted and has to be hashed inside the lakehouse                                                                                                                                 | ⏳ Pending |
+| Hide PII data in bronze layer         | After data ingestion from JSON, PII still can be extracted and has to be hashed inside the lakehouse or saved in restricted table to maintain per-customer analytics                                                                 | ⏳ Pending |
 | Dead Letter Queue MERGE               | Fixing DLQ data as business stakeholders prefer and MERGE it into silver layer                                                                                                                                                       | ⏳ Pending |
 | Soda Quality Governance               | Soda tool that can keep values in check and notify us if anything went sideway like null IDs or -ve prices                                                                                                                           | ⏳ Pending |
 | Secure Kafka connection               | Using Kafka's special binary with SSL certification in order to secure transit                                                                                                                                                       | ⏳ Pending |
@@ -136,17 +136,18 @@ The above diagrams illustrate how the schema is derived in that project includin
 This got solved by querying the silver layer directly since it's refreshed every 30s and adding additional analytics ontop of it every single refresh "predicate pushdown helps alot each time a query engine hits the catalog for data location beside parquet metadata"
 
 ---
-### 2) Enabling TLS in Trino & Ranger for authentication & autherization
+### 2) Enabling TLS for in-transit encryption between Trino & Ranger for authentication & autherization
 I used a library made by [Filippo Valsorda](https://github.com/filosottile) called [mkcert](https://github.com/filosottile/mkcert) "CMD line tool that helps developers generate locally trusted certificate for localhost access" that issues a local development certificate that can authenticated and injected that certificates in both Trino & Ranger Java TrustStore in order to verify the connection between each other
 
 ---
 ### 3) Availability in Kafka
 Kafka offers availability by mirroring the broker into 3 which can over failovers quite well in most scenarios "also rack-aware in cloud solutions which make physical fails like electricity issue on a single rack doesn't destroy the whole cluster", This scenario I couldn't proceed with since my local PC doesn't have enough memory for it beside all the other thing running together
+**This demo is running in RF=1 meaning only one broker exists**
 
 ---
 ### 4) Gold layer builder trigger
-To make the gold layer refresh for the most fresh data I opted for a timer that in an ongoing streaming pipeline that trigger every 5 mins which is not perfect solution for outages and failures but this can be solved with Airflow or Kestra far better
+To make the gold layer refresh for the most fresh data I opted for a timer "GOLD_OVERLAP_MINUTES" and "gold_control" table that in an ongoing streaming pipeline that trigger every 5 mins which is not perfect solution for outages and failures but this can be solved with Airflow or Kestra far better
 
 ---
 ### 5) Exactly-Once Semantics
-Exactly-once semantics has to be applied in kafka by idempotency where broker itself drop off another version of the same message paired with MERGE INTO available my Apache Iceberg with enough window to allow late ariving data will result in what we aim for
+Exactly-once semantics has to be applied in kafka by idempotency where broker dedupes retries from producer using producerID,epoch and sequence paired with MERGE INTO available my Apache Iceberg with enough window to allow late ariving data and Spark checkpoints in a redundant store like cloud buckets will result in what we aim for
