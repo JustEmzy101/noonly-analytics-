@@ -24,7 +24,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - Spark has master/worker architecture which make it highly scalable
 - It has a version on almost every cloud solution so, migration can me a little bit easier
 - Well supported in Kubernetes which my intention to run later on
-- supports every major data source/format such as parquet,avro or xlsx
+- supports every major data source/format such as Parquet/Avro/ORC/JSON/CSV
 - works well in python and can get better in JAVA especially when using user-defined function "not the best in python due to seriallization overhead"
 - Supports Structured Streaming "which would work in most of streaming usecases" and Batch Processing 
 ### Kafka:
@@ -37,7 +37,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 ### Apache Iceberg:
 - Iceberg is Open Table Format which allows psuedo-database behavior like optimistic-locking scenarios and ACID compliance especially in version 3 "which I didn't chose here since it's still not supported yet by the stack I chose"
 - It works like Apache Hudi or Databricks' Delta Table so, technical debt is faily low in case of migration if needed
-- Supports alot of modern query engines including the ones I used "Spark & Trino" and many others like GCP Dremel
+- Supports alot of modern query engines including the ones I used "Spark & Trino" 
 - Handles massive amounts of data well enough if paired with the right catalog "We are talking Petabytes-sized data"
 - If the catalog supports it, we can rollback after a wrong ingested data which can make work go smoothly "yeah we know it's late data" but we didn't corrupt the whole table and avoid the cleanup phase and just deletes the wrong snapshot of the table and start fresh after fixing the issue
 - It allows different writing behavior according to the usecase, you can re-write the whole file in batching, or can add small files for streaming and collect them on read
@@ -56,7 +56,7 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 - It has security zones which drastically minimizes blast radius when breaches occurs
 - It supports modern Access control systems like LDAP or OAUTH2 which helps connecting everything together
   
-  #### Apache Solr:
+### Apache Solr:
   - It's a sub-system for Ranger which allows tracking of activity on the data like who got denied from what and vice-verse "That's a big help when we trace a breach to know who was the source"
   - We can use to determine the usage on certain table and the hit rate on it
 
@@ -89,11 +89,13 @@ This is a chains-free project where I intended not to depend on any cloud soluti
 
 ## Architecture:
 ![System architecture](docs/img/noonly_architecture_v4.svg)
-
-As the clear layout of the whole architecture shows, the generation part starts with tracking website actions like viewing cart, purchasing a product, file for a refund..etc and it's configured to push the data to a kafka topic inside a kafka broker "in this usecase both the controller and broker lies inside a single container, RAM prices are high atm" → Spark ingest the data from kafka every 30 seconds and split it into 2 route 1) write it as it comes in bronze layer however the data looks messy "that our audit layer were we can refer for problems and re-ingist on failures"
-2) Parse the data, detect some anomolies and transform it if it can be fixed and write it to silver layer, else write to dead letter queue for later ingestion with more robust and null-filling transformation "all writes usually goes to the main branch of nessie" →
-Nessie does its job of tracking the parquet files that form the table and make it ready for reading for later usage.
-    The other branch is the serving layer where downstream users can interact with the data using Superset that handle query loads to Trino where Trino authenticate the users over HTTP/S TLS v1.2 "I made a local certificate since password authentication can only be used over TLS enabled or have a reverse proxy that terminate TLS and forward unencrypted HTTP request to trino codinator" → Trino asks ranger **Autherization** if the user trying to query the data can access it and to what level for row-level access control → Ranger asks the database for that request and replies with deny/allow access → Trino retrieve the data and push it to Superset so user can see the data 
+As the clear layout of the whole architecture shows
+1. Producer → Kafka topic events
+2. Spark micro-batch (30 s) reads topic
+3. Bronze: MERGE raw payload → nessie.streaming.events_raw
+4. Validate → Silver MERGE into nessie.streaming.events, bad rows → DLQ
+5. Gold job every 5 min → fact/dim/aggregate tables
+6. Serving: Superset → Trino → Ranger (RLS) → Nessie → MinIO → Iceberg
 
 ### Spark Streaming pipeline design:
 ![Spark streaming flow](docs/img/spark_flowchart.svg)
@@ -109,7 +111,7 @@ It works every 5 min to deliver relatively fresh data from silver layer to gold 
  ---
  
 ### Schema of the database:
-![Schema of the database](docs/img/arch_diagram_v2.png)
+![Schema of the database](docs/img/schema_diagram.png)
 ![Schema of the database](docs/img/schema_ER_diagram.png)
 The above diagrams illustrate how the schema is derived in that project including multiple tables for multiple usage, dimensions for deriving suplmentary data like customer names, address..etc & facts tables that state a fact like a item sold or refund happened or order has been put in and lastly, aggregate tables for our use-cases to have an overview over the business performance like daily sales, product inventory and so on
 
@@ -130,17 +132,21 @@ The above diagrams illustrate how the schema is derived in that project includin
 | Kubernetes Deployment                 | Deploying the whole stack on control/worker nodes in Kubernetes                                                                                                                                                                      | ⏳ Pending |
 <!-- zen:cols=187,544,104 -->
 # Project Challenges & Suggested Solution:
-## 1) Having sub-minute aggregates
+### 1) Having sub-minute aggregates
 This got solved by querying the silver layer directly since it's refreshed every 30s and adding additional analytics ontop of it every single refresh "predicate pushdown helps alot each time a query engine hits the catalog for data location beside parquet metadata"
 
 ---
-## 2) Enabling TLS in Trino & Ranger for authentication & autherization
+### 2) Enabling TLS in Trino & Ranger for authentication & autherization
 I used a library made by [Filippo Valsorda](https://github.com/filosottile) called [mkcert](https://github.com/filosottile/mkcert) "CMD line tool that helps developers generate locally trusted certificate for localhost access" that issues a local development certificate that can authenticated and injected that certificates in both Trino & Ranger Java TrustStore in order to verify the connection between each other
 
 ---
-## 3) Availability in Kafka
+### 3) Availability in Kafka
 Kafka offers availability by mirroring the broker into 3 which can over failovers quite well in most scenarios "also rack-aware in cloud solutions which make physical fails like electricity issue on a single rack doesn't destroy the whole cluster", This scenario I couldn't proceed with since my local PC doesn't have enough memory for it beside all the other thing running together
 
 ---
-## 4) Gold layer builder trigger
+### 4) Gold layer builder trigger
 To make the gold layer refresh for the most fresh data I opted for a timer that in an ongoing streaming pipeline that trigger every 5 mins which is not perfect solution for outages and failures but this can be solved with Airflow or Kestra far better
+
+---
+### 5) Exactly-Once Semantics
+Exactly-once semantics has to be applied in kafka by idempotency where broker itself drop off another version of the same message paired with MERGE INTO available my Apache Iceberg with enough window to allow late ariving data will result in what we aim for
