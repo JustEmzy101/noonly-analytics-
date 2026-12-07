@@ -132,10 +132,19 @@ def get_v2_column_ddl() -> list[tuple[str, str]]:
     return [(f.name, f.sql_type) for f in FIELD_REGISTRY if f.is_v2]
 
 
-def get_stream_selects() -> list:
-    """List of F.col("payload.x").alias("x") for build_stream().select()."""
+def get_stream_selects(exclude: set[str] | None = None) -> list:
+    """List of F.col("payload.x").alias("x") for build_stream().select().
+
+    Args:
+        exclude: Field names to skip (e.g., {"event_ts"} which is handled separately).
+    """
     from pyspark.sql import functions as F
-    return [F.col(f"payload.{f.name}").alias(f.name) for f in FIELD_REGISTRY]
+    exclude = exclude or set()
+    return [
+        F.col(f"payload.{f.name}").alias(f.name)
+        for f in FIELD_REGISTRY
+        if f.name not in exclude
+    ]
 
 
 def get_create_table_ddl(table_name: str, partition_col: str = "event_ts") -> str:

@@ -254,7 +254,8 @@ def build_stream(spark: SparkSession):
             "kafka_timestamp",
             "raw_payload",
             "payload",
-            *get_stream_selects(),   # expands to all payload fields
+            *get_stream_selects(exclude={"event_ts"}),   # expands to all payload fields except event_ts
+            F.col("payload.event_ts").alias("event_ts_raw"),
             F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
         )
         .withColumn("ingest_ts", F.current_timestamp()))
