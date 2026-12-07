@@ -25,6 +25,20 @@ from payload_validation import (
 from kafka import KafkaAdminClient
 from kafka.errors import KafkaError, NoBrokersAvailable
 
+# Schema registry - single source of truth
+from schema_registry import (
+    get_event_schema,
+    get_target_columns,
+    get_v2_column_ddl,
+    get_stream_selects,
+    get_create_table_ddl,
+    get_raw_table_ddl,
+    get_rejected_table_ddl,
+    get_merge_insert_clauses,
+    FIELD_REGISTRY,
+    VALIDATION_ENUMS,
+)
+
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(message)s",
@@ -124,75 +138,10 @@ JSON_NUMBER_TOKEN = rf"^(?:{JSON_NUMBER}|NaN|Infinity|-Infinity)$"
 JSON_INTEGER_TOKEN = r"^-?(?:0|[1-9]\d*)$"
 DOUBLE_MAX = 1.7976931348623157e308
 
-TARGET_COLUMNS = [
-    "event_id", "producer_id", "sequence_number", "event_type", "customer_id",
-    "product_id", "product_category", "quantity", "unit_price", "total_amount",
-    "event_ts", "kafka_key", "kafka_topic", "kafka_partition", "kafka_offset",
-    "kafka_timestamp", "ingest_ts", "raw_payload", "schema_version", "session_id",
-    "order_id", "customer_segment", "country", "region", "product_brand",
-    "discount_amount", "tax_amount", "shipping_amount", "currency", "channel",
-    "device_type", "campaign_id", "promo_code", "payment_method",
-    "payment_status", "original_order_id", "refund_amount", "return_reason",
-]
-
-V2_COLUMN_DDL = [
-    ("schema_version", "INT"),
-    ("session_id", "STRING"),
-    ("order_id", "STRING"),
-    ("customer_segment", "STRING"),
-    ("country", "STRING"),
-    ("region", "STRING"),
-    ("product_brand", "STRING"),
-    ("discount_amount", "DOUBLE"),
-    ("tax_amount", "DOUBLE"),
-    ("shipping_amount", "DOUBLE"),
-    ("currency", "STRING"),
-    ("channel", "STRING"),
-    ("device_type", "STRING"),
-    ("campaign_id", "STRING"),
-    ("promo_code", "STRING"),
-    ("payment_method", "STRING"),
-    ("payment_status", "STRING"),
-    ("original_order_id", "STRING"),
-    ("refund_amount", "DOUBLE"),
-    ("return_reason", "STRING"),
-]
-
-EVENT_SCHEMA = T.StructType(
-    [
-        T.StructField("event_id", T.StringType()),
-        T.StructField("producer_id", T.StringType()),
-        T.StructField("sequence_number", T.IntegerType()),
-        T.StructField("event_type", T.StringType()),
-        T.StructField("customer_id", T.IntegerType()),
-        T.StructField("product_id", T.IntegerType()),
-        T.StructField("product_category", T.StringType()),
-        T.StructField("quantity", T.IntegerType()),
-        T.StructField("unit_price", T.DoubleType()),
-        T.StructField("total_amount", T.DoubleType()),
-        T.StructField("event_ts", T.StringType()),
-        T.StructField("schema_version", T.IntegerType()),
-        T.StructField("session_id", T.StringType()),
-        T.StructField("order_id", T.StringType()),
-        T.StructField("customer_segment", T.StringType()),
-        T.StructField("country", T.StringType()),
-        T.StructField("region", T.StringType()),
-        T.StructField("product_brand", T.StringType()),
-        T.StructField("discount_amount", T.DoubleType()),
-        T.StructField("tax_amount", T.DoubleType()),
-        T.StructField("shipping_amount", T.DoubleType()),
-        T.StructField("currency", T.StringType()),
-        T.StructField("channel", T.StringType()),
-        T.StructField("device_type", T.StringType()),
-        T.StructField("campaign_id", T.StringType()),
-        T.StructField("promo_code", T.StringType()),
-        T.StructField("payment_method", T.StringType()),
-        T.StructField("payment_status", T.StringType()),
-        T.StructField("original_order_id", T.StringType()),
-        T.StructField("refund_amount", T.DoubleType()),
-        T.StructField("return_reason", T.StringType()),
-    ]
-)
+# Generated from schema registry - single source of truth
+TARGET_COLUMNS = get_target_columns()
+V2_COLUMN_DDL = get_v2_column_ddl()
+EVENT_SCHEMA = get_event_schema()
 
 # --------------------------------------------------------------------------- #
 # Setup
@@ -261,7 +210,7 @@ def build_spark() -> SparkSession:
             "spark.hadoop.fs.s3a.aws.credentials.provider",
             "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
         )
-        .config("spark.sql.join.preferSortMergeJoin","false")
+        .config("spark.sql.join.preferSortMergeJoin", "false")
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
@@ -305,38 +254,8 @@ def build_stream(spark: SparkSession):
             "kafka_timestamp",
             "raw_payload",
             "payload",
-            F.col("payload.event_id").alias("event_id"),
-            F.col("payload.producer_id").alias("producer_id"),
-            F.col("payload.sequence_number").alias("sequence_number"),
-            F.col("payload.event_type").alias("event_type"),
-            F.col("payload.customer_id").alias("customer_id"),
-            F.col("payload.product_id").alias("product_id"),
-            F.col("payload.product_category").alias("product_category"),
-            F.col("payload.quantity").alias("quantity"),
-            F.col("payload.unit_price").alias("unit_price"),
-            F.col("payload.total_amount").alias("total_amount"),
-            F.col("payload.event_ts").alias("event_ts_raw"),
+            *get_stream_selects(),   # expands to all payload fields
             F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
-            F.col("payload.schema_version").alias("schema_version"),
-            F.col("payload.session_id").alias("session_id"),
-            F.col("payload.order_id").alias("order_id"),
-            F.col("payload.customer_segment").alias("customer_segment"),
-            F.col("payload.country").alias("country"),
-            F.col("payload.region").alias("region"),
-            F.col("payload.product_brand").alias("product_brand"),
-            F.col("payload.discount_amount").alias("discount_amount"),
-            F.col("payload.tax_amount").alias("tax_amount"),
-            F.col("payload.shipping_amount").alias("shipping_amount"),
-            F.col("payload.currency").alias("currency"),
-            F.col("payload.channel").alias("channel"),
-            F.col("payload.device_type").alias("device_type"),
-            F.col("payload.campaign_id").alias("campaign_id"),
-            F.col("payload.promo_code").alias("promo_code"),
-            F.col("payload.payment_method").alias("payment_method"),
-            F.col("payload.payment_status").alias("payment_status"),
-            F.col("payload.original_order_id").alias("original_order_id"),
-            F.col("payload.refund_amount").alias("refund_amount"),
-            F.col("payload.return_reason").alias("return_reason"),
         )
         .withColumn("ingest_ts", F.current_timestamp()))
 
@@ -840,120 +759,10 @@ def ensure_table_columns(
 def ensure_target_table(spark: SparkSession) -> None:
     logger.info("Ensuring namespace and Iceberg tables exist")
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}")
-    spark.sql(
-        f"""
-        CREATE TABLE IF NOT EXISTS {FULL_TABLE_NAME} (
-            event_id STRING,
-            producer_id STRING,
-            sequence_number INT,
-            event_type STRING,
-            customer_id INT,
-            product_id INT,
-            product_category STRING,
-            quantity INT,
-            unit_price DOUBLE,
-            total_amount DOUBLE,
-            event_ts TIMESTAMP,
-            kafka_key STRING,
-            kafka_topic STRING,
-            kafka_partition INT,
-            kafka_offset BIGINT,
-            kafka_timestamp TIMESTAMP,
-            ingest_ts TIMESTAMP,
-            raw_payload STRING,
-            schema_version INT,
-            session_id STRING,
-            order_id STRING,
-            customer_segment STRING,
-            country STRING,
-            region STRING,
-            product_brand STRING,
-            discount_amount DOUBLE,
-            tax_amount DOUBLE,
-            shipping_amount DOUBLE,
-            currency STRING,
-            channel STRING,
-            device_type STRING,
-            campaign_id STRING,
-            promo_code STRING,
-            payment_method STRING,
-            payment_status STRING,
-            original_order_id STRING,
-            refund_amount DOUBLE,
-            return_reason STRING
-        )
-        USING iceberg
-        PARTITIONED BY (days(event_ts))
-        TBLPROPERTIES (
-            'format-version'='2',
-            'gc.enabled'='true',
-            'write.format.default'='parquet',
-            'write.parquet.compression-codec'='zstd',
-            'write.target-file-size-bytes'='134217728',
-            'write.distribution-mode'='hash',
-            'write.delete.mode'='merge-on-read',
-            'write.update.mode'='merge-on-read',
-            'write.merge.mode'='merge-on-read',
-            'write.spark.fanout.enabled'='true'
-        )
-        """
-    )
+    spark.sql(get_create_table_ddl(FULL_TABLE_NAME))
     ensure_table_columns(spark, FULL_TABLE_NAME, V2_COLUMN_DDL)
-    spark.sql(
-        f"""
-        CREATE TABLE IF NOT EXISTS {FULL_RAW_TABLE} (
-            kafka_topic     STRING,
-            kafka_key       STRING,
-            kafka_partition INT,
-            kafka_offset    BIGINT,
-            kafka_timestamp TIMESTAMP,
-            raw_value       BINARY,
-            ingest_ts       TIMESTAMP,
-            batch_id        BIGINT
-        )
-        USING iceberg
-        PARTITIONED BY (days(kafka_timestamp))
-        TBLPROPERTIES (
-            'format-version'='2',
-            'gc.enabled'='true',
-            'write.format.default'='parquet',
-            'write.parquet.compression-codec'='zstd',
-            'write.delete.mode'='merge-on-read',
-            'write.update.mode'='merge-on-read',
-            'write.merge.mode'='merge-on-read'
-        )
-        """
-    )
-    spark.sql(
-            f"""
-            CREATE TABLE IF NOT EXISTS {REJECTED_TABLE} (
-                reject_reason   STRING,
-                kafka_topic     STRING,
-                kafka_key       STRING,
-                kafka_partition INT,
-                kafka_offset    BIGINT,
-                kafka_timestamp TIMESTAMP,
-                raw_payload     STRING,
-                rejected_ts     TIMESTAMP,
-                batch_id        BIGINT
-            )
-            USING iceberg
-            PARTITIONED BY (days(kafka_timestamp))
-            TBLPROPERTIES (
-                'format-version'='2',
-                'gc.enabled'='true',
-                'write.format.default'='parquet',
-                'write.parquet.compression-codec'='zstd',
-                'write.target-file-size-bytes'='134217728',
-                'write.distribution-mode'='hash',
-                'write.delete.mode'='merge-on-read',
-                'write.update.mode'='merge-on-read',
-                'write.merge.mode'='merge-on-read'
-            )
-
-            """
-        )
-
+    spark.sql(get_raw_table_ddl(FULL_RAW_TABLE))
+    spark.sql(get_rejected_table_ddl(REJECTED_TABLE))
 
 
 # --------------------------------------------------------------------------- #
@@ -1177,31 +986,11 @@ def ingest_batch(batch_df, batch_id: int) -> None:
             minutes=SILVER_MERGE_FUTURE_TOLERANCE_MINUTES
         )
 
-        insert_columns = """
-            event_id, producer_id, sequence_number, event_type, customer_id,
-            product_id, product_category, quantity, unit_price, total_amount,
-            event_ts, kafka_key, kafka_topic, kafka_partition, kafka_offset,
-            kafka_timestamp, ingest_ts, raw_payload, schema_version, session_id,
-            order_id, customer_segment, country, region, product_brand,
-            discount_amount, tax_amount, shipping_amount, currency, channel,
-            device_type, campaign_id, promo_code, payment_method,
-            payment_status, original_order_id, refund_amount, return_reason
-        """
-        insert_values = """
-            source.event_id, source.producer_id, source.sequence_number,
-            source.event_type, source.customer_id, source.product_id,
-            source.product_category, source.quantity, source.unit_price,
-            source.total_amount, source.event_ts, source.kafka_key,
-            source.kafka_topic, source.kafka_partition, source.kafka_offset,
-            source.kafka_timestamp, source.ingest_ts, source.raw_payload,
-            source.schema_version, source.session_id, source.order_id,
-            source.customer_segment, source.country, source.region,
-            source.product_brand, source.discount_amount, source.tax_amount,
-            source.shipping_amount, source.currency, source.channel,
-            source.device_type, source.campaign_id, source.promo_code,
-            source.payment_method, source.payment_status,
-            source.original_order_id, source.refund_amount, source.return_reason
-        """
+        insert_columns, insert_values = get_merge_insert_clauses()
+
+        # Build UPDATE SET clause from ALL_FIELDS (payload + metadata)
+        from schema_registry import ALL_FIELDS
+        update_clauses = ",\n                    ".join(f"target.{f.name} = source.{f.name}" for f in ALL_FIELDS)
 
         view = f"incoming_events_batch_{batch_id}"
         incoming.createOrReplaceTempView(view)
@@ -1214,44 +1003,7 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                 AND target.event_ts >= TIMESTAMP '{_sql_timestamp_literal(window_start)}'
                 AND target.event_ts <= TIMESTAMP '{_sql_timestamp_literal(window_end)}'
                 WHEN MATCHED AND source.event_ts > target.event_ts THEN UPDATE SET 
-                    target.event_id = source.event_id,
-                    target.producer_id = source.producer_id,
-                    target.sequence_number = source.sequence_number,
-                    target.event_type = source.event_type,
-                    target.customer_id = source.customer_id,
-                    target.product_id = source.product_id,
-                    target.product_category = source.product_category,
-                    target.quantity = source.quantity,
-                    target.unit_price = source.unit_price,
-                    target.total_amount = source.total_amount,
-                    target.event_ts = source.event_ts,
-                    target.kafka_key = source.kafka_key,
-                    target.kafka_topic = source.kafka_topic,
-                    target.kafka_partition = source.kafka_partition,
-                    target.kafka_offset = source.kafka_offset,
-                    target.kafka_timestamp = source.kafka_timestamp,
-                    target.raw_payload = source.raw_payload,
-                    target.schema_version = source.schema_version,
-                    target.session_id = source.session_id,
-                    target.order_id = source.order_id,
-                    target.customer_segment = source.customer_segment,
-                    target.country = source.country,
-                    target.region = source.region,
-                    target.product_brand = source.product_brand,
-                    target.discount_amount = source.discount_amount,
-                    target.tax_amount = source.tax_amount,
-                    target.shipping_amount = source.shipping_amount,
-                    target.currency = source.currency,
-                    target.channel = source.channel,
-                    target.device_type = source.device_type,
-                    target.campaign_id = source.campaign_id,
-                    target.promo_code = source.promo_code,
-                    target.payment_method = source.payment_method,
-                    target.payment_status = source.payment_status,
-                    target.original_order_id = source.original_order_id,
-                    target.refund_amount = source.refund_amount,
-                    target.return_reason = source.return_reason,
-                    target.ingest_ts = source.ingest_ts
+                    {update_clauses}
                 WHEN NOT MATCHED THEN
                     INSERT ({insert_columns})
                     VALUES ({insert_values})
@@ -1265,8 +1017,6 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         if incoming is not None:
             incoming.unpersist()
         batch_df.unpersist()
-
-
 
 
 
