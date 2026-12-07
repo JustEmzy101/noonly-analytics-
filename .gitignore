@@ -3,7 +3,7 @@
 .env.*
 !.env.example
 config/superset/.env
-
+/.zennotes
 # Generated certificates, keys and keystores
 certs/
 *.pem

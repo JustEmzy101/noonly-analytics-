@@ -15,6 +15,7 @@ from payload_validation import (
     ALLOWED_EVENT_TYPES,
     ALLOWED_PAYMENT_METHODS,
     ALLOWED_PRODUCT_CATEGORIES,
+    BASE_ALLOWED_FIELDS,
     BASE_REQUIRED_FIELDS,
     MAX_EVENT_ID_LENGTH,
     TOTAL_AMOUNT_TOLERANCE,
@@ -111,6 +112,16 @@ SCALAR_JSON = (
     + r"|true|false|null|NaN|Infinity|-Infinity"
     r"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$"
 )
+JSON_NUMBER = r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?"
+JSON_VALUE_TOKEN = (
+    r"(?:"
+    + JSON_STRING
+    + r"|true|false|null|NaN|Infinity|-Infinity|"
+    + JSON_NUMBER
+    + r"|\{|\[)"
+)
+JSON_NUMBER_TOKEN = rf"^(?:{JSON_NUMBER}|NaN|Infinity|-Infinity)$"
+JSON_INTEGER_TOKEN = r"^-?(?:0|[1-9]\d*)$"
 DOUBLE_MAX = 1.7976931348623157e308
 
 TARGET_COLUMNS = [
@@ -355,6 +366,32 @@ def _non_finite(column: F.Column) -> F.Column:
     )
 
 
+def _json_value_token(raw_payload: F.Column, field: str) -> F.Column:
+    """Return the raw JSON token for a top-level field, or an empty string.
+
+    Spark 3.5's from_json(..., StringType()) coerces numbers, booleans, arrays,
+    and objects into strings. The token is used to enforce the original JSON
+    scalar type before Spark's coercion hides it.
+    """
+    pattern = (
+        rf'(?:^\s*\{{|,)\s*"{re.escape(field)}"\s*:\s*'
+        rf"({JSON_VALUE_TOKEN})"
+    )
+    return F.regexp_extract(raw_payload, pattern, 1)
+
+
+def _is_json_string(raw_payload: F.Column, field: str) -> F.Column:
+    return _json_value_token(raw_payload, field).rlike(r'^"')
+
+
+def _is_json_number(raw_payload: F.Column, field: str) -> F.Column:
+    return _json_value_token(raw_payload, field).rlike(JSON_NUMBER_TOKEN)
+
+
+def _is_json_integer(raw_payload: F.Column, field: str) -> F.Column:
+    return _json_value_token(raw_payload, field).rlike(JSON_INTEGER_TOKEN)
+
+
 def add_reject_reason_native(
     df,
     fallback_now_epoch: int,
@@ -407,17 +444,6 @@ def add_reject_reason_native(
     valid_scalar = trimmed.rlike(SCALAR_JSON)
     object_ok = keys.isNotNull() & payload.isNotNull()
 
-    quantity_text = F.get_json_object(raw_payload, "$.quantity")
-    quantity_double = quantity_text.cast("double")
-    fractional_quantity = (
-        quantity_text.isNotNull()
-        & quantity_double.isNotNull()
-        & (
-            ((quantity_double % F.lit(1.0)) != 0)
-            | quantity_text.rlike(r"[.eE]")
-        )
-    )
-
     # Validation must be replay-stable. Kafka's record timestamp is the time
     # source here; the batch clock is only a fallback for records that have no
     # usable broker timestamp. current_timestamp() would change on replay and
@@ -429,19 +455,20 @@ def add_reject_reason_native(
         kafka_timestamp.isNotNull()
         & (kafka_timestamp >= F.lit(datetime(1970, 1, 1, tzinfo=timezone.utc))),
         kafka_timestamp,
-        ).otherwise(fallback_now)
-    
+    ).otherwise(fallback_now)
+
     future_limit = validation_now + F.expr(
         f"INTERVAL {int(max_future_minutes)} MINUTES"
     )
     age_limit = validation_now - F.expr(f"INTERVAL {int(max_age_days)} DAYS")
 
-    is_v2 = F.coalesce(schema_version, F.lit(1)) >= F.lit(2)
+    is_v2 = schema_version == F.lit(2)
     base_required = F.array(*[F.lit(field) for field in BASE_REQUIRED_FIELDS])
+    base_allowed = F.array(*[F.lit(field) for field in BASE_ALLOWED_FIELDS])
     v2_required = F.array(*[F.lit(field) for field in V2_REQUIRED_FIELDS])
     v2_allowed = F.array(*[F.lit(field) for field in V2_ALLOWED_FIELDS])
     required_keys = F.when(is_v2, v2_required).otherwise(base_required)
-    allowed_keys = F.when(is_v2, v2_allowed).otherwise(base_required)
+    allowed_keys = F.when(is_v2, v2_allowed).otherwise(base_allowed)
     missing_keys = F.array_except(required_keys, keys)
     extra_keys = F.array_except(keys, allowed_keys)
 
@@ -478,7 +505,24 @@ def add_reject_reason_native(
     )
     add(object_ok & (F.size(keys) == 0), "empty_json_object")
 
-    # Schema version
+    # Kafka transport integrity: a record without a broker timestamp cannot be
+    # assigned to a day partition in bronze, so reject it to the DLQ.
+    add(kafka_timestamp.isNull(), "missing_kafka_timestamp")
+
+    # Schema version. A present but NULL version is invalid; a missing one is
+    # handled by the required-field checks below.
+    add(
+        object_ok
+        & F.array_contains(keys, "schema_version")
+        & schema_version.isNull(),
+        "invalid_schema_version",
+    )
+    add(
+        object_ok
+        & schema_version.isNotNull()
+        & ~_is_json_integer(raw_payload, "schema_version"),
+        "invalid_schema_version",
+    )
     add(
         schema_version.isNotNull() & ~schema_version.isin(1, 2),
         "invalid_schema_version",
@@ -503,6 +547,12 @@ def add_reject_reason_native(
     add(object_ok & (F.size(extra_keys) > 0), "extra_fields")
 
     # event_id
+    add(
+        object_ok
+        & event_id.isNotNull()
+        & ~_is_json_string(raw_payload, "event_id"),
+        "invalid_event_id",
+    )
     add(event_id.isNull(), "missing_event_id")
     add(event_id == "", "invalid_event_id")
     add(F.length(event_id) > MAX_EVENT_ID_LENGTH, "event_id_too_long")
@@ -510,15 +560,33 @@ def add_reject_reason_native(
 
     # producer_id
     add(
+        object_ok
+        & producer_id.isNotNull()
+        & ~_is_json_string(raw_payload, "producer_id"),
+        "invalid_producer_id",
+    )
+    add(
         producer_id.isNull() | (F.length(producer_id) == 0),
         "invalid_producer_id",
     )
 
     # sequence_number
+    add(
+        object_ok
+        & sequence_number.isNotNull()
+        & ~_is_json_integer(raw_payload, "sequence_number"),
+        "invalid_sequence_number",
+    )
     add(sequence_number.isNull(), "invalid_sequence_number")
     add(sequence_number <= 0, "non_positive_sequence_number")
 
     # event_type
+    add(
+        object_ok
+        & event_type.isNotNull()
+        & ~_is_json_string(raw_payload, "event_type"),
+        "invalid_event_type",
+    )
     add(
         event_type.isNull() | (F.length(event_type) == 0),
         "invalid_event_type",
@@ -529,12 +597,30 @@ def add_reject_reason_native(
     )
 
     # customer_id / product_id
+    add(
+        object_ok
+        & customer_id.isNotNull()
+        & ~_is_json_integer(raw_payload, "customer_id"),
+        "invalid_customer_id",
+    )
     add(customer_id.isNull(), "invalid_customer_id")
     add(customer_id <= 0, "non_positive_customer_id")
+    add(
+        object_ok
+        & product_id.isNotNull()
+        & ~_is_json_integer(raw_payload, "product_id"),
+        "invalid_product_id",
+    )
     add(product_id.isNull(), "invalid_product_id")
     add(product_id <= 0, "non_positive_product_id")
 
     # product_category
+    add(
+        object_ok
+        & product_category.isNotNull()
+        & ~_is_json_string(raw_payload, "product_category"),
+        "invalid_product_category",
+    )
     add(
         product_category.isNull() | (F.length(product_category) == 0),
         "invalid_product_category",
@@ -546,38 +632,62 @@ def add_reject_reason_native(
     )
 
     # quantity
-    add(fractional_quantity, "fractional_quantity")
+    quantity_is_number = _is_json_number(raw_payload, "quantity")
+    quantity_is_integer = _is_json_integer(raw_payload, "quantity")
+    add(quantity.isNotNull() & ~quantity_is_number, "invalid_quantity")
+    add(
+        quantity.isNotNull()
+        & quantity_is_number
+        & ~quantity_is_integer,
+        "fractional_quantity",
+    )
     add(quantity.isNull(), "invalid_quantity")
     add(quantity <= 0, "non_positive_quantity")
 
     # unit_price
+    add(
+        unit_price.isNotNull()
+        & ~_is_json_number(raw_payload, "unit_price"),
+        "invalid_unit_price",
+    )
     add(unit_price.isNull(), "invalid_unit_price")
     add(_non_finite(unit_price), "non_finite_unit_price")
     add(unit_price <= 0, "non_positive_unit_price")
 
+    # total_amount
+    add(
+        total_amount.isNotNull()
+        & ~_is_json_number(raw_payload, "total_amount"),
+        "invalid_total_amount",
+    )
+    add(total_amount.isNull(), "invalid_total_amount")
+    add(_non_finite(total_amount), "non_finite_total_amount")
+    add(total_amount <= 0, "non_positive_total_amount")
+
     # v2 required string fields
-    add(is_v2 & (session_id.isNull() | (F.length(session_id) == 0)), "invalid_session_id")
-    add(is_v2 & (order_id.isNull() | (F.length(order_id) == 0)), "invalid_order_id")
-    add(
-        is_v2 & (customer_segment.isNull() | (F.length(customer_segment) == 0)),
-        "invalid_customer_segment",
-    )
-    add(is_v2 & (country.isNull() | (F.length(country) == 0)), "invalid_country")
-    add(is_v2 & (region.isNull() | (F.length(region) == 0)), "invalid_region")
-    add(
-        is_v2 & (product_brand.isNull() | (F.length(product_brand) == 0)),
-        "invalid_product_brand",
-    )
-    add(is_v2 & (currency.isNull() | (F.length(currency) == 0)), "invalid_currency")
-    add(is_v2 & (channel.isNull() | (F.length(channel) == 0)), "invalid_channel")
-    add(
-        is_v2 & (device_type.isNull() | (F.length(device_type) == 0)),
-        "invalid_device_type",
-    )
-    add(
-        is_v2 & (payment_method.isNull() | (F.length(payment_method) == 0)),
-        "invalid_payment_method",
-    )
+    for field in (
+        "session_id",
+        "order_id",
+        "customer_segment",
+        "country",
+        "region",
+        "product_brand",
+        "currency",
+        "channel",
+        "device_type",
+        "payment_method",
+    ):
+        column = F.col(field)
+        add(
+            is_v2
+            & column.isNotNull()
+            & ~_is_json_string(raw_payload, field),
+            f"invalid_{field}",
+        )
+        add(
+            is_v2 & (column.isNull() | (F.length(column) == 0)),
+            f"invalid_{field}",
+        )
 
     add(
         is_v2
@@ -605,20 +715,63 @@ def add_reject_reason_native(
     )
 
     # v2 money fields
-    add(is_v2 & discount_amount.isNull(), "invalid_discount_amount")
-    add(is_v2 & _non_finite(discount_amount), "non_finite_discount_amount")
-    add(is_v2 & (discount_amount < 0), "negative_discount_amount")
-    add(is_v2 & tax_amount.isNull(), "invalid_tax_amount")
-    add(is_v2 & _non_finite(tax_amount), "non_finite_tax_amount")
-    add(is_v2 & (tax_amount < 0), "negative_tax_amount")
-    add(is_v2 & shipping_amount.isNull(), "invalid_shipping_amount")
-    add(is_v2 & _non_finite(shipping_amount), "non_finite_shipping_amount")
-    add(is_v2 & (shipping_amount < 0), "negative_shipping_amount")
+    for field in ("discount_amount", "tax_amount", "shipping_amount"):
+        column = F.col(field)
+        add(
+            is_v2
+            & column.isNotNull()
+            & ~_is_json_number(raw_payload, field),
+            f"invalid_{field}",
+        )
+        add(is_v2 & column.isNull(), f"invalid_{field}")
+        add(is_v2 & _non_finite(column), f"non_finite_{field}")
+        add(is_v2 & (column < 0), f"negative_{field}")
 
-    # total_amount
-    add(total_amount.isNull(), "invalid_total_amount")
-    add(_non_finite(total_amount), "non_finite_total_amount")
-    add(total_amount <= 0, "non_positive_total_amount")
+    # v2 optional string fields
+    for field in (
+        "campaign_id",
+        "promo_code",
+        "original_order_id",
+        "return_reason",
+        "payment_status",
+    ):
+        column = F.col(field)
+        add(
+            is_v2
+            & column.isNotNull()
+            & ~_is_json_string(raw_payload, field),
+            f"invalid_{field}",
+        )
+
+    # refunds
+    is_refund = event_type == F.lit("refund")
+    add(
+        is_refund
+        & original_order_id.isNotNull()
+        & ~_is_json_string(raw_payload, "original_order_id"),
+        "invalid_original_order_id",
+    )
+    add(
+        is_refund
+        & (original_order_id.isNull() | (F.length(original_order_id) == 0)),
+        "invalid_original_order_id",
+    )
+    add(
+        is_refund
+        & refund_amount.isNotNull()
+        & ~_is_json_number(raw_payload, "refund_amount"),
+        "invalid_refund_amount",
+    )
+    add(is_refund & refund_amount.isNull(), "invalid_refund_amount")
+    add(is_refund & _non_finite(refund_amount), "non_finite_refund_amount")
+    add(is_refund & (refund_amount <= 0), "non_positive_refund_amount")
+    add(
+        is_refund
+        & refund_amount.isNotNull()
+        & total_amount.isNotNull()
+        & (F.abs(refund_amount - total_amount) > F.lit(TOTAL_AMOUNT_TOLERANCE)),
+        "inconsistent_refund_amount",
+    )
 
     v1_expected_total = F.round(quantity * unit_price, 2)
     v2_expected_total = F.round(
@@ -634,25 +787,12 @@ def add_reject_reason_native(
         "inconsistent_total_amount",
     )
 
-    # refunds
-    is_refund = is_v2 & (event_type == F.lit("refund"))
-    add(
-        is_refund
-        & (original_order_id.isNull() | (F.length(original_order_id) == 0)),
-        "invalid_original_order_id",
-    )
-    add(is_refund & refund_amount.isNull(), "invalid_refund_amount")
-    add(is_refund & _non_finite(refund_amount), "non_finite_refund_amount")
-    add(is_refund & (refund_amount <= 0), "non_positive_refund_amount")
-    add(
-        is_refund
-        & refund_amount.isNotNull()
-        & total_amount.isNotNull()
-        & (F.abs(refund_amount - total_amount) > F.lit(TOTAL_AMOUNT_TOLERANCE)),
-        "inconsistent_refund_amount",
-    )
-
     # event_ts
+    add(
+        event_ts_raw.isNotNull()
+        & ~_is_json_string(raw_payload, "event_ts"),
+        "wrong_type_event_ts",
+    )
     add(event_ts_raw.isNull(), "missing_event_ts")
     add(event_ts_raw == "", "empty_event_ts")
     add(event_ts_raw.rlike(DATE_ONLY), "event_ts_date_only")
@@ -682,7 +822,6 @@ def add_reject_reason_native(
         *[F.when(condition, F.lit(reason)) for condition, reason in checks]
     )
     return df.withColumn("reject_reason", reason)
-
 
 def ensure_table_columns(
     spark: SparkSession,
@@ -821,48 +960,86 @@ def ensure_target_table(spark: SparkSession) -> None:
 # Batch processing
 # --------------------------------------------------------------------------- #
 def write_bronze(batch_df, batch_id: int) -> None:
-    """Append every Kafka record to the raw audit table before validation.
+    """Write Kafka records with a broker timestamp to the raw audit table.
 
-    The write is append-only: duplicates on Kafka coordinates are collapsed
-    within the batch, but a replayed foreachBatch can append the same offsets
-    again. Cross-replay deduplication is handled by event_id when silver is
-    derived.
+    Records with a NULL kafka_timestamp cannot be assigned to a day partition;
+    they are skipped here and routed to the rejected table by ingest_batch.
+    Duplicates on Kafka coordinates are collapsed within the batch, and the
+    MERGE keeps replayed batches idempotent on (topic, partition, offset).
     """
     session = batch_df.sparkSession
     view = f"bronze_batch_{batch_id}"
-    
 
-    insert_columns = """
-        kafka_topic, kafka_key, kafka_partition, kafka_offset,
-        kafka_timestamp, raw_value, ingest_ts, batch_id
-    """
-    insert_values = """
-        s.kafka_topic, s.kafka_key, s.kafka_partition, s.kafka_offset,
-        s.kafka_timestamp, s.raw_value, s.ingest_ts, s.batch_id
-    """
-    out = batch_df.withColumn("batch_id", F.lit(batch_id).cast("bigint"))
+    stats = batch_df.agg(
+        F.count(F.lit(1)).alias("n"),
+        F.count(F.col("kafka_timestamp")).alias("ts_count"),
+        F.min("kafka_timestamp").alias("min_ts"),
+        F.max("kafka_timestamp").alias("max_ts"),
+    ).first()
+
+    if stats["n"] == 0:
+        return None
+
+    skipped = stats["n"] - stats["ts_count"]
+    if skipped:
+        logger.warning(
+            "Batch %s: %s record(s) have a NULL kafka_timestamp; "
+            "routing them to the rejected table",
+            batch_id,
+            skipped,
+        )
+    if stats["ts_count"] == 0:
+        return None
+
+    lower = stats["min_ts"].replace(hour=0, minute=0, second=0, microsecond=0)
+    upper = (
+        stats["max_ts"].replace(hour=0, minute=0, second=0, microsecond=0)
+        + timedelta(days=1)
+    )
+    bronze_df = batch_df.filter(F.col("kafka_timestamp").isNotNull())
+    out = bronze_df.withColumn("batch_id", F.lit(batch_id).cast("bigint"))
     out.createOrReplaceTempView(view)
     try:
-            #NOTE: replaced the merge statement into insert only since we need to know the true state of the parsed_stream
-            # and can later dedupe data across batches moving from bronze to silver
-            # the deduplication here happens only on batch only for network hiccups that can emit the kafka msg twice 
-        session.sql(
-            f"""
-            INSERT INTO {FULL_RAW_TABLE} ({insert_columns})
-            SELECT {insert_values}
+        # Deduplicate within the batch and keep replays idempotent via MERGE.
+        session.sql(f"""
+        MERGE INTO {FULL_RAW_TABLE} AS target
+        USING (
+            SELECT kafka_topic,
+            kafka_key,
+            kafka_partition,
+            kafka_offset,
+            kafka_timestamp,
+            raw_value,
+            ingest_ts,
+            batch_id
             FROM (
                 SELECT *,
                     ROW_NUMBER() OVER (
-                        PARTITION BY kafka_topic, kafka_partition, kafka_offset 
+                        PARTITION BY kafka_topic, kafka_partition, kafka_offset
                         ORDER BY kafka_timestamp ASC
                     ) AS rn
                 FROM {view}
-            ) s
-            WHERE s.rn = 1
-            """
-        )
+            ) s0
+            WHERE s0.rn = 1
+        ) AS source
+        ON  target.kafka_topic     = source.kafka_topic
+        AND target.kafka_partition = source.kafka_partition
+        AND target.kafka_offset    = source.kafka_offset
+        AND target.kafka_timestamp = source.kafka_timestamp
+        AND target.kafka_timestamp >= TIMESTAMP '{_sql_timestamp_literal(lower)}'
+        AND target.kafka_timestamp <  TIMESTAMP '{_sql_timestamp_literal(upper)}'
+        WHEN NOT MATCHED THEN
+            INSERT (
+                kafka_topic, kafka_key, kafka_partition, kafka_offset,
+                kafka_timestamp, raw_value, ingest_ts, batch_id
+            )
+            VALUES (
+                source.kafka_topic, source.kafka_key, source.kafka_partition,
+                source.kafka_offset, source.kafka_timestamp, source.raw_value,
+                source.ingest_ts, source.batch_id
+            )""")
     except Exception:
-        logger.exception("Failed to insert bronze batch %s", batch_id)
+        logger.exception("Failed to merge bronze batch %s", batch_id)
         raise
     finally:
         session.catalog.dropTempView(view)
@@ -870,9 +1047,9 @@ def write_bronze(batch_df, batch_id: int) -> None:
 def write_rejected(rejected_df, batch_id: int) -> None:
     """Append rejected records to the dead-letter table.
 
-    Duplicates on Kafka coordinates are collapsed within the batch. A replayed
-    batch can append the same offsets again, mirroring the append-only bronze
-    table.
+    Duplicates on Kafka coordinates are collapsed within the batch. Cross-replay
+    duplicates are intentionally left in place for the daily deduplication job,
+    which hashes business records and keeps the first occurrence.
     """
     session = rejected_df.sparkSession
     view = f"rejected_batch_{batch_id}"
@@ -899,14 +1076,8 @@ def write_rejected(rejected_df, batch_id: int) -> None:
     """
 
     try:
-        if out.isEmpty():
-            logger.info("Nothing to be rejected in batch %s", batch_id)
-            return
         out.createOrReplaceTempView(view)
-        #INFO: Here we append only on the rejected rows " which we filter alot of them before"
-        #TODO: contact "business stakeholders" for consulting on what they prefer to fix the data
-        # like assuming a currency, fill gaps in data with default values.. etc to later 
-        # merge the data on silver layer in a daily batch job
+        # Cross-replay dedupe is handled by the daily business-record hashing job.
         session.sql(
             f"""
             INSERT INTO {REJECTED_TABLE} ({insert_columns})
@@ -926,7 +1097,7 @@ def write_rejected(rejected_df, batch_id: int) -> None:
         )
     except Exception:
         logger.exception(
-            "Merging rejected data has failed on batch %s",
+            "Inserting rejected data failed on batch %s",
             batch_id,
         )
         raise
@@ -985,6 +1156,7 @@ def ingest_batch(batch_df, batch_id: int) -> None:
         stats = incoming.agg(
             F.count(F.lit(1)).alias("row_count"),
             F.max("event_ts").alias("max_ts"),
+            F.min("event_ts").alias("min_ts")
         ).first()
 
         if stats["row_count"] == 0:
@@ -996,7 +1168,11 @@ def ingest_batch(batch_df, batch_id: int) -> None:
             logger.warning("Batch %s: no usable event_ts; skipping merge", batch_id)
             return
 
-        window_start = max_ts - timedelta(days=SILVER_MERGE_LOOKBACK_DAYS)
+        # Anchor the merge window to the oldest event in the batch so
+        # late-arriving duplicates can still match existing rows.
+        window_start = stats["min_ts"] - timedelta(
+            days=SILVER_MERGE_LOOKBACK_DAYS
+        )
         window_end = max_ts + timedelta(
             minutes=SILVER_MERGE_FUTURE_TOLERANCE_MINUTES
         )

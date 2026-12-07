@@ -17,6 +17,7 @@ def valid_event() -> dict:
     quantity = 2
     unit_price = 149.99
     return {
+        "schema_version": 1,
         "event_id": "7b8f1f3d-6174-4af0-b1a3-9d30ce3a9f77",
         "producer_id": "python-producer",
         "sequence_number": 1,
@@ -200,6 +201,34 @@ class PayloadValidationTest(unittest.TestCase):
                 )
             )
         )
+
+    def test_schema_version_required(self):
+        self.assertEqual(
+            "missing_required_fields",
+            self.classify(encode(self.without("schema_version"))),
+        )
+
+    def test_v1_refund_validation(self):
+        refund = self.with_change(event_type="refund")
+        self.assertEqual(
+            "invalid_original_order_id", self.classify(encode(refund))
+        )
+
+        refund = self.with_change(
+            event_type="refund",
+            original_order_id="ord-123",
+            refund_amount=1.0,
+        )
+        self.assertEqual(
+            "inconsistent_refund_amount", self.classify(encode(refund))
+        )
+
+        refund = self.with_change(
+            event_type="refund",
+            original_order_id="ord-123",
+            refund_amount=299.98,
+        )
+        self.assertIsNone(self.classify(encode(refund)))
 
     def test_shape_failures(self):
         both_missing = copy.deepcopy(valid_event())
