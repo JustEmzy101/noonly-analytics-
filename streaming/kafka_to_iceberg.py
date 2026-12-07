@@ -1250,7 +1250,8 @@ def ingest_batch(batch_df, batch_id: int) -> None:
                     target.payment_status = source.payment_status,
                     target.original_order_id = source.original_order_id,
                     target.refund_amount = source.refund_amount,
-                    target.return_reason = source.return_reason
+                    target.return_reason = source.return_reason,
+                    target.ingest_ts = source.ingest_ts
                 WHEN NOT MATCHED THEN
                     INSERT ({insert_columns})
                     VALUES ({insert_values})
