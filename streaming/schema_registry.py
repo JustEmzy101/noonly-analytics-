@@ -48,7 +48,7 @@ FIELD_REGISTRY = [
           validation="positive_finite"),
     Field("total_amount", T.DoubleType(), "DOUBLE", nullable=False,
           validation="positive_finite"),
-    Field("event_ts", T.StringType(), "STRING", nullable=False),
+    Field("event_ts", T.StringType(), "TIMESTAMP", nullable=False),
     # ---- V2-only fields ----
     Field("schema_version", T.IntegerType(), "INT", nullable=False,
           is_v2=True, validation="enum:schema_version"),
