@@ -13,7 +13,7 @@ from kafka.errors import KafkaError, NoBrokersAvailable
 from schema_registry import (
     ALL_FIELDS,
     get_target_columns,
-    get_v2_column_ddl,
+    get_all_column_ddl,
     get_create_table_ddl,
     get_raw_table_ddl,
     get_rejected_table_ddl,
@@ -74,7 +74,7 @@ WAIT_FOR_KAFKA_DELAY_SECONDS = int(os.getenv("WAIT_FOR_KAFKA_DELAY_SECONDS", "5"
 EVENT_TS_MAX_FUTURE_MINUTES = int(os.getenv("EVENT_TS_MAX_FUTURE_MINUTES", "5"))
 EVENT_TS_MAX_AGE_DAYS = int(os.getenv("EVENT_TS_MAX_AGE_DAYS", "30"))
 SILVER_MERGE_LOOKBACK_DAYS = float(
-    os.getenv("SILVER_MERGE_LOOKBACK_DAYS", "1")
+    os.getenv("SILVER_MERGE_LOOKBACK_DAYS", str(EVENT_TS_MAX_AGE_DAYS))
 )
 SILVER_MERGE_FUTURE_TOLERANCE_MINUTES = int(
     os.getenv(
@@ -89,7 +89,7 @@ REJECTED_TABLE = f"{ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}.events_rejected"
 
 # Generated from schema registry - single source of truth
 TARGET_COLUMNS = get_target_columns()
-V2_COLUMN_DDL = get_v2_column_ddl()
+ALL_COLUMN_DDL = get_all_column_ddl()
 
 # --------------------------------------------------------------------------- #
 # Setup
@@ -146,13 +146,16 @@ def ensure_topic(admin: KafkaAdminClient) -> None:
 
 
 def build_spark() -> SparkSession:
+    catalog = ICEBERG_CATALOG
+    prefix = f"spark.sql.catalog.{catalog}"
+
     spark = (
         SparkSession.builder.appName(APP_NAME)
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", OUTPUT_SHUFFLE_PARTITIONS)
-        .config("spark.sql.catalog.nessie.warehouse", f"s3://{S3_BUCKET}/")
-        .config("spark.sql.catalog.nessie.ref", NESSIE_REF)
-        .config("spark.sql.catalog.nessie.s3.endpoint", S3_ENDPOINT)
+        .config(f"{prefix}.warehouse", f"s3://{S3_BUCKET}/")
+        .config(f"{prefix}.ref", NESSIE_REF)
+        .config(f"{prefix}.s3.endpoint", S3_ENDPOINT)
         .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
         .config(
             "spark.hadoop.fs.s3a.aws.credentials.provider",
@@ -221,7 +224,7 @@ def ensure_target_table(spark: SparkSession) -> None:
     logger.info("Ensuring namespace and Iceberg tables exist")
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ICEBERG_CATALOG}.{ICEBERG_NAMESPACE}")
     spark.sql(get_create_table_ddl(FULL_TABLE_NAME))
-    ensure_table_columns(spark, FULL_TABLE_NAME, V2_COLUMN_DDL)
+    ensure_table_columns(spark, FULL_TABLE_NAME, ALL_COLUMN_DDL)
     spark.sql(get_raw_table_ddl(FULL_RAW_TABLE))
     spark.sql(get_rejected_table_ddl(REJECTED_TABLE))
     ensure_table_columns(
@@ -240,10 +243,11 @@ def ensure_target_table(spark: SparkSession) -> None:
 def write_bronze(batch_df, batch_id: int) -> None:
     """Write Kafka records with a broker timestamp to the raw audit table.
 
-    Records with a NULL kafka_timestamp cannot be assigned to a day partition;
-    they are skipped here and routed to the rejected table by ingest_batch.
-    Duplicates on Kafka coordinates are collapsed within the batch, and the
-    MERGE keeps replayed batches idempotent on (topic, partition, offset).
+    Records with a NULL kafka_timestamp are skipped here; the validation stage
+    flags them as "missing_kafka_timestamp" and the rejected-table MERGE routes
+    them idempotently. Duplicates on Kafka coordinates are collapsed within the
+    batch, and the MERGE keeps replayed batches idempotent on
+    (topic, partition, offset).
     """
     session = batch_df.sparkSession
     view = f"bronze_batch_{batch_id}"
@@ -258,15 +262,27 @@ def write_bronze(batch_df, batch_id: int) -> None:
     if stats["n"] == 0:
         return None
 
+    # Records without a broker timestamp cannot be written to bronze here.
+    # add_reject_reason_native() already flags them as "missing_kafka_timestamp",
+    # so they flow through ingest_batch -> write_rejected, whose MERGE is
+    # idempotent on Kafka coordinates. Do NOT write them directly from here:
+    # a replayed batch would append them twice, resurrecting the DLQ
+    # duplication bug this pipeline is supposed to avoid.
     skipped = stats["n"] - stats["ts_count"]
     if skipped:
         logger.warning(
             "Batch %s: %s record(s) have a NULL kafka_timestamp; "
-            "routing them to the rejected table",
+            "deferring them to the rejected-table path",
             batch_id,
             skipped,
         )
+
+    bronze_df = batch_df.filter(F.col("kafka_timestamp").isNotNull())
     if stats["ts_count"] == 0:
+        logger.info(
+            "Batch %s: no records with a valid kafka_timestamp for bronze",
+            batch_id,
+        )
         return None
 
     lower = stats["min_ts"].replace(hour=0, minute=0, second=0, microsecond=0)
@@ -274,7 +290,6 @@ def write_bronze(batch_df, batch_id: int) -> None:
         stats["max_ts"].replace(hour=0, minute=0, second=0, microsecond=0)
         + timedelta(days=1)
     )
-    bronze_df = batch_df.filter(F.col("kafka_timestamp").isNotNull())
     out = bronze_df.withColumn("batch_id", F.lit(batch_id).cast("bigint"))
     out.createOrReplaceTempView(view)
     try:
@@ -303,7 +318,6 @@ def write_bronze(batch_df, batch_id: int) -> None:
         ON  target.kafka_topic     = source.kafka_topic
         AND target.kafka_partition = source.kafka_partition
         AND target.kafka_offset    = source.kafka_offset
-        AND target.kafka_timestamp = source.kafka_timestamp
         AND target.kafka_timestamp >= TIMESTAMP '{_sql_timestamp_literal(lower)}'
         AND target.kafka_timestamp <  TIMESTAMP '{_sql_timestamp_literal(upper)}'
         WHEN NOT MATCHED THEN
@@ -325,9 +339,9 @@ def write_bronze(batch_df, batch_id: int) -> None:
 def write_rejected(rejected_df, batch_id: int) -> None:
     """Append rejected records to the dead-letter table.
 
-    Duplicates on Kafka coordinates are collapsed within the batch. Cross-replay
-    duplicates are intentionally left in place for the daily deduplication job,
-    which hashes business records and keeps the first occurrence.
+    Duplicates on Kafka coordinates (topic, partition, offset) are collapsed
+    within the batch and across replays using MERGE. The first occurrence
+    (by rejected_ts) is kept.
     """
     session = rejected_df.sparkSession
     view = f"rejected_batch_{batch_id}"
@@ -346,40 +360,40 @@ def write_rejected(rejected_df, batch_id: int) -> None:
         F.lit(batch_id).cast("bigint").alias("batch_id"),
     )
 
-    insert_columns = """
-        reject_reason, kafka_topic, kafka_key, kafka_partition, kafka_offset,
-        kafka_timestamp, raw_value, raw_payload, raw_payload_base64,
-        rejected_ts, batch_id
-    """
-    insert_values = """
-        s.reject_reason, s.kafka_topic, s.kafka_key, s.kafka_partition,
-        s.kafka_offset, s.kafka_timestamp, s.raw_value, s.raw_payload,
-        s.raw_payload_base64, s.rejected_ts, s.batch_id
-    """
-
     try:
         out.createOrReplaceTempView(view)
-        # Cross-replay dedupe is handled by the daily business-record hashing job.
+        # Cross-replay dedupe is handled by MERGE on Kafka coordinates.
         session.sql(
             f"""
-            INSERT INTO {REJECTED_TABLE} ({insert_columns})
-            SELECT {insert_values}
-            FROM (
-                SELECT *,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY kafka_topic,
-                                        kafka_partition,
-                                        kafka_offset
-                        ORDER BY rejected_ts ASC
-                    ) AS rn
-                FROM {view}
-            ) AS s
-            WHERE s.rn = 1
+            MERGE INTO {REJECTED_TABLE} AS target
+            USING (
+                SELECT *
+                FROM (
+                    SELECT *,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY kafka_topic, kafka_partition, kafka_offset
+                            ORDER BY rejected_ts ASC
+                        ) AS rn
+                    FROM {view}
+                ) AS deduped
+                WHERE deduped.rn = 1
+            ) AS source
+            ON  target.kafka_topic     = source.kafka_topic
+            AND target.kafka_partition = source.kafka_partition
+            AND target.kafka_offset    = source.kafka_offset
+            WHEN NOT MATCHED THEN
+                INSERT (reject_reason, kafka_topic, kafka_key, kafka_partition, kafka_offset,
+                        kafka_timestamp, raw_value, raw_payload, raw_payload_base64,
+                        rejected_ts, batch_id)
+                VALUES (source.reject_reason, source.kafka_topic, source.kafka_key,
+                        source.kafka_partition, source.kafka_offset, source.kafka_timestamp,
+                        source.raw_value, source.raw_payload, source.raw_payload_base64,
+                        source.rejected_ts, source.batch_id)
             """
         )
     except Exception:
         logger.exception(
-            "Inserting rejected data failed on batch %s",
+            "Merging rejected data failed on batch %s",
             batch_id,
         )
         raise
@@ -431,9 +445,9 @@ def ingest_batch(batch_df, batch_id: int) -> None:
             logger.warning("Batch %s: no usable event_ts; skipping merge", batch_id)
             return
 
-        # Anchor the merge window to the oldest event in the batch so
-        # late-arriving duplicates can still match existing rows.
-        window_start = stats["min_ts"] - timedelta(
+        # Anchor the merge window to the newest event in the batch so
+        # the lookback period covers late-arriving corrections for older events.
+        window_start = stats["max_ts"] - timedelta(
             days=SILVER_MERGE_LOOKBACK_DAYS
         )
         window_end = max_ts + timedelta(
@@ -482,6 +496,14 @@ def main() -> None:
         ensure_topic(admin)
     finally:
         admin.close()
+
+    if SILVER_MERGE_LOOKBACK_DAYS < EVENT_TS_MAX_AGE_DAYS:
+        raise ValueError(
+            f"SILVER_MERGE_LOOKBACK_DAYS ({SILVER_MERGE_LOOKBACK_DAYS:g}) must be "
+            f">= EVENT_TS_MAX_AGE_DAYS ({EVENT_TS_MAX_AGE_DAYS:g}); otherwise "
+            "late-arriving corrections older than the merge lookback will insert "
+            "duplicate event_ids. Raise the lookback or lower the age limit."
+        )
 
     spark = build_spark()
     try:

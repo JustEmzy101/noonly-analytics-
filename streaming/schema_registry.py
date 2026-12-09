@@ -92,6 +92,11 @@ def get_v2_column_ddl() -> list[tuple[str, str]]:
     return [(f.name, f.sql_type) for f in FIELD_REGISTRY if f.is_v2]
 
 
+def get_all_column_ddl() -> list[tuple[str, str]]:
+    """(name, sql_type) for ALTER TABLE ADD COLUMNS (all payload fields)."""
+    return [(f.name, f.sql_type) for f in FIELD_REGISTRY]
+
+
 def get_stream_selects(exclude: set[str] | None = None) -> list:
     """List of F.col("payload.x").alias("x") for build_stream().select().
 

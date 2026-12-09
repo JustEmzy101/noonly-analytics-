@@ -126,7 +126,16 @@ def parse_payload(df: DataFrame) -> DataFrame:
             "payload",
             *get_stream_selects(exclude={"event_ts"}),
             F.col("payload.event_ts").alias("event_ts_raw"),
-            F.to_timestamp(F.col("payload.event_ts")).alias("event_ts"),
+            # Accept ISO-8601 (with timezone) first; fall back to epoch millis
+            # encoded as a string of digits. Non-numeric strings cast to NULL
+            # and remain NULL through the fallback, so genuinely bad values are
+            # still rejected downstream.
+            F.coalesce(
+                F.to_timestamp(F.col("payload.event_ts")),
+                (
+                    F.col("payload.event_ts").cast("bigint") / F.lit(1000)
+                ).cast("timestamp"),
+            ).alias("event_ts"),
         )
     )
 
@@ -562,14 +571,17 @@ def add_reject_reason_native(
     add(event_ts_raw.isNull(), "missing_event_ts")
     add(event_ts_raw == "", "empty_event_ts")
     add(event_ts_raw.rlike(DATE_ONLY), "event_ts_date_only")
-    add(event_ts_raw.rlike(DIGITS), "event_ts_epoch_millis")
     add(event_ts_raw.rlike(NAIVE_ISO), "event_ts_missing_timezone")
+    # event_ts is accepted as ISO-8601-with-timezone OR epoch millis (all digits).
     add(
-        event_ts_raw.isNotNull() & ~event_ts_raw.rlike(ISO_WITH_TZ),
+        event_ts_raw.isNotNull()
+        & ~event_ts_raw.rlike(ISO_WITH_TZ)
+        & ~event_ts_raw.rlike(DIGITS),
         "unparseable_event_ts",
     )
     add(
-        event_ts_raw.rlike(ISO_WITH_TZ) & event_ts.isNull(),
+        (event_ts_raw.rlike(ISO_WITH_TZ) | event_ts_raw.rlike(DIGITS))
+        & event_ts.isNull(),
         "event_ts_invalid_calendar",
     )
     add(event_ts > future_limit, "event_ts_in_future")

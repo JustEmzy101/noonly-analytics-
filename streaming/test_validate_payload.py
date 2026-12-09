@@ -266,7 +266,6 @@ class ValidatePayloadTest(unittest.TestCase):
                 self.with_change(event_ts=now.replace(tzinfo=None).isoformat()),
                 "event_ts_missing_timezone",
             ),
-            (self.with_change(event_ts=str(NOW * 1000)), "event_ts_epoch_millis"),
             (
                 self.with_change(event_ts="2026-02-30T12:00:00+00:00"),
                 "event_ts_invalid_calendar",
@@ -283,6 +282,19 @@ class ValidatePayloadTest(unittest.TestCase):
         for event, reason in cases:
             with self.subTest(reason=reason):
                 self.assert_reason(encode(event), reason)
+
+    def test_event_ts_epoch_millis_is_accepted(self):
+        self.assert_reason(
+            encode(self.with_change(event_ts=str(NOW * 1000))), None
+        )
+
+    def test_event_ts_out_of_range_epoch_millis(self):
+        # A digit string too large for the accepted window must still be
+        # rejected, not silently accepted as NULL-parsed.
+        self.assert_reason(
+            encode(self.with_change(event_ts="9" * 19)),
+            "event_ts_invalid_calendar",
+        )
 
     def test_event_ts_boundaries_and_z_suffix(self):
         now = NOW_DT
