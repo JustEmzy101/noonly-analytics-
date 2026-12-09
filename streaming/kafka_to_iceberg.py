@@ -61,6 +61,7 @@ ICEBERG_NAMESPACE = _env_identifier("ICEBERG_NAMESPACE", "streaming")
 ICEBERG_TABLE = _env_identifier("ICEBERG_TABLE", "events")
 ICEBERG_RAW_TABLE = _env_identifier("ICEBERG_RAW_TABLE", "events_raw")
 NESSIE_REF = os.getenv("NESSIE_REF", "main")
+NESSIE_URI = os.getenv("NESSIE_URI", "http://nessie:19120/api/v2")
 S3_BUCKET = os.getenv("S3_BUCKET", "warehouse")
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://minio:9000")
 CHECKPOINT_LOCATION = os.getenv(
@@ -145,22 +146,40 @@ def ensure_topic(admin: KafkaAdminClient) -> None:
     logger.info("Attaching to existing Kafka topic %s", KAFKA_TOPIC)
 
 
+# Template defaults: these mirror config/spark/spark-defaults.conf so the
+# module can bootstrap its own Iceberg/Nessie catalog config without relying
+# on an external Spark defaults file.
 def build_spark() -> SparkSession:
-    catalog = ICEBERG_CATALOG
-    prefix = f"spark.sql.catalog.{catalog}"
+    prefix = f"spark.sql.catalog.{ICEBERG_CATALOG}"
 
     spark = (
         SparkSession.builder.appName(APP_NAME)
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", OUTPUT_SHUFFLE_PARTITIONS)
-        .config(f"{prefix}.warehouse", f"s3://{S3_BUCKET}/")
+        .config(prefix, "org.apache.iceberg.spark.SparkCatalog")
+        .config(
+            f"{prefix}.catalog-impl",
+            "org.apache.iceberg.nessie.NessieCatalog",
+        )
+        .config(f"{prefix}.uri", NESSIE_URI)
         .config(f"{prefix}.ref", NESSIE_REF)
+        .config(f"{prefix}.warehouse", f"s3://{S3_BUCKET}/")
         .config(f"{prefix}.s3.endpoint", S3_ENDPOINT)
+        .config(f"{prefix}.s3.path-style-access", "true")
+        .config(f"{prefix}.io-impl", "org.apache.iceberg.aws.s3.S3FileIO")
+        .config(
+            "spark.sql.extensions",
+            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions,"
+            "org.projectnessie.spark.extensions.NessieSparkSessionExtensions",
+        )
+        .config("spark.sql.defaultCatalog", ICEBERG_CATALOG)
         .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
         .config(
             "spark.hadoop.fs.s3a.aws.credentials.provider",
             "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
         )
+        .config("spark.hadoop.fs.s3a.path.style.access", "true")
+        .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
         .config("spark.sql.join.preferSortMergeJoin", "false")
         .getOrCreate()
     )
@@ -445,10 +464,18 @@ def ingest_batch(batch_df, batch_id: int) -> None:
             logger.warning("Batch %s: no usable event_ts; skipping merge", batch_id)
             return
 
-        # Anchor the merge window to the newest event in the batch so
-        # the lookback period covers late-arriving corrections for older events.
-        window_start = stats["max_ts"] - timedelta(
-            days=SILVER_MERGE_LOOKBACK_DAYS
+        # Span the merge window from the earliest event in the batch through
+        # the freshest, keeping the late-correction lookback tail. The window
+        # must cover the whole batch so no valid row falls outside the ON
+        # predicate and gets re-inserted with a duplicate event_id.
+        lookback_start = max_ts - timedelta(days=SILVER_MERGE_LOOKBACK_DAYS)
+        batch_min_ts = stats["min_ts"]
+        # min() covers both the full batch span and the lookback tail;
+        # guard against a null min_ts.
+        window_start = (
+            lookback_start
+            if batch_min_ts is None
+            else min(batch_min_ts, lookback_start)
         )
         window_end = max_ts + timedelta(
             minutes=SILVER_MERGE_FUTURE_TOLERANCE_MINUTES
