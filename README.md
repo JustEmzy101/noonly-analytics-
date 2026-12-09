@@ -250,30 +250,46 @@ This demo stops before step 1: one plaintext file, one password, never rotated. 
 
 ```
 .
-├── assets/                       # Dockerfiles, Compose definition, and MIT License
 ├── certs/                        # Local CA, certs and keystores (gitignored)
 ├── config/                       # Tailored configuration for each service
 │   ├── ranger/
 │   ├── spark/
 │   ├── superset/
 │   └── trino/
+│       └── catalog/              # Nessie catalog properties
 ├── docs/
 │   ├── img/                      # Architecture, pipeline and schema diagrams
 │   └── ranger-policies.sample.json
 ├── producer/                     # Synthetic e-commerce event producer
+│   ├── app.py
+│   ├── Dockerfile
+│   └── requirements.txt
 ├── reference/                    # Static retail reference data
+│   └── retail_reference.py
 ├── scripts/                      # Certificate generation (gen-certs.sh)
 ├── streaming/                    # Spark jobs and shared validation logic
 │   ├── kafka_to_iceberg.py       # Kafka -> bronze/silver/DLQ streaming job
 │   ├── gold_builder.py           # Silver -> gold builder job
-│   ├── payload_validation.py     # Payload classification and validation
-│   ├── test_payload_validation.py
+│   ├── payload_validation.py     # Event contract: fields, enums, limits
+│   ├── schema_registry.py        # Event/DLQ schemas and Iceberg DDL
+│   ├── validation_rules.py       # Reusable Spark validation predicates
+│   ├── validate_payload.py       # Parsing + Spark-native validation
+│   ├── test_validate_payload.py  # Parsing, validation and DDL tests
+│   ├── VALIDATION_CONSOLIDATION_PLAN.md
 │   └── wap_compat_check.py       # Bronze/silver compatibility check
+├── docker-compose.yml            # Full local stack definition
+├── Dockerfile.ranger
+├── Dockerfile.spark
+├── Dockerfile.superset
+├── Dockerfile.trino
+├── .dockerignore
 ├── .env.example                  # Local demo configuration template
+├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
-> `certs/` and `.env` are generated locally and are not committed. Container build files and the Compose definition live under `assets/`.
+> `certs/` and `.env` are generated locally and are not committed. Container build files and the Compose definition live at the repository root. Local caches (`.ruff_cache/`, `.zennotes/`, `.venv/`, `__pycache__/`) are gitignored and omitted.
 
 ---
 
@@ -305,12 +321,47 @@ This demo stops before step 1: one plaintext file, one password, never rotated. 
 
 All values above come from `.env.example`; if you changed `.env`, use your values instead. These are intentionally weak demo credentials, and the ports bind to all host interfaces — only run this on a LAN you trust. `RANGER_ADMIN_PASSWORD` must match the password seeded for the Ranger admin account; it is not stored in `config/ranger/ranger-admin-site.xml`.
 
+### Run the Validation Tests
+
+The streaming suite covers payload parsing, Spark-native validation, duplicate handling, and the silver/DLQ DDL. It does not read Kafka or write to Nessie, MinIO, or Iceberg, so it does not need the rest of the stack to be healthy.
+
+The `streaming/` directory is mounted read-only at `/opt/spark/bin/tests/` in the Spark containers, so the test can import the modules next to it. Run it with `spark-submit` from the `spark-kafka-to-iceberg` container:
+
+```bash
+docker compose exec spark-kafka-to-iceberg bash -lc '
+  cd /opt/spark/bin/tests &&
+  export PYTHONWARNINGS="ignore::ResourceWarning" &&
+  /opt/spark/bin/spark-submit --master "local[1]" \
+    test_validate_payload.py --verbose
+'
+```
+
+Expected tail:
+
+```text
+test_valid_v2_event_and_refund (...) ... ok
+
+----------------------------------------------------------------------
+Ran 32 tests in 26.328s
+
+OK
+```
+
+Notes:
+
+- `--verbose` prints one line per test. Without it, `unittest` prints a single `.` per passing test.
+- The whole `streaming/` directory is at `/opt/spark/bin/tests`, so `schema_registry`, `validate_payload`, and `validation_rules` are importable without extra `PYTHONPATH` setup.
+- `PYTHONWARNINGS="ignore::ResourceWarning"` hides the harmless py4j `unclosed <socket.socket ...>` noise without hiding other warnings or test failures.
+- Use `spark-submit`, not plain `python3 -m unittest`. Inside the Spark image, plain `python3` does not add the bundled PySpark libraries to `PYTHONPATH`, so every test is reported as `skipped` and the run looks green when nothing ran.
+- The suite forces `local[1]` in `setUpClass`, so it will not appear in the Spark Master UI. That is intentional: these are unit-level behavior tests, not a cluster integration test.
+- `spark-kafka-to-iceberg` must be running. If it is not, start it with `docker compose up -d spark-kafka-to-iceberg`.
+
 ---
 
 <a id="license-contributing"></a>
 
 ## License & Contributing
 
-Released under the [MIT License](assets/LICENSE) © 2026 Marwan Mohamed Zidane.
+Released under the [MIT License](LICENSE) © 2026 Marwan Mohamed Zidane.
 
 Issues, ideas, and contributions are welcome. If you plan to run or extend the stack, open an issue first so the change can be scoped. This is a local demo: never commit `.env`, `certs/`, or any real customer data, and do not expose the demo ports to the internet.

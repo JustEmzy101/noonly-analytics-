@@ -31,6 +31,8 @@ x-spark-image: &spark-image
     context: .
     dockerfile: Dockerfile.spark
   image: custom_spark:v1
+  volumes:
+    - ./streaming:/opt/spark/bin/tests:ro
 
 services:
   kafka:
@@ -115,7 +117,6 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
-
   spark-worker-2:
     <<: *spark-image
     container_name: spark-worker-2
@@ -249,6 +250,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
     volumes:
       - ./streaming:/opt/spark-apps/streaming
+      - ./streaming:/opt/spark/bin/tests:ro
     command:
       - /opt/spark/bin/spark-submit
       - --master
@@ -298,6 +300,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
     volumes:
       - ./streaming:/opt/spark-apps/streaming
+      - ./streaming:/opt/spark/bin/tests:ro
       - ./reference:/opt/spark-apps/reference:ro
     command:
       - /opt/spark/bin/spark-submit
