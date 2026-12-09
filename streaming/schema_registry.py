@@ -1,19 +1,12 @@
 """Single source of truth for the events schema.
 
-All schema-derived artifacts (StructType, DDL, column lists, validation rules)
-are generated from the FIELD_REGISTRY below.
+All schema-derived artifacts (StructType, DDL, column lists, merge clauses) are
+generated from the FIELD_REGISTRY below. Validation rules live in
+``validate_payload.py`` and read their contract constants from
+``payload_validation.py``.
 """
 from dataclasses import dataclass
 from pyspark.sql import types as T
-from payload_validation import (
-    ALLOWED_CHANNELS,
-    ALLOWED_CURRENCIES,
-    ALLOWED_CUSTOMER_SEGMENTS,
-    ALLOWED_DEVICE_TYPES,
-    ALLOWED_EVENT_TYPES,
-    ALLOWED_PAYMENT_METHODS,
-    ALLOWED_PRODUCT_CATEGORIES,
-)
 
 # --------------------------------------------------------------------------- #
 # Canonical field definitions
@@ -25,60 +18,42 @@ class Field:
     sql_type: str                  # Iceberg/SQL DDL type
     nullable: bool = True
     is_v2: bool = False            # Only present when schema_version == 2
-    validation: str | None = None  # Validation rule key (see VALIDATORS)
 
 
 FIELD_REGISTRY = [
     # ---- Base fields (v1 + v2) ----
     Field("event_id", T.StringType(), "STRING", nullable=False),
     Field("producer_id", T.StringType(), "STRING", nullable=False),
-    Field("sequence_number", T.IntegerType(), "INT", nullable=False,
-          validation="positive"),
-    Field("event_type", T.StringType(), "STRING", nullable=False,
-          validation="enum:event_type"),
-    Field("customer_id", T.IntegerType(), "INT", nullable=False,
-          validation="positive"),
-    Field("product_id", T.IntegerType(), "INT", nullable=False,
-          validation="positive"),
-    Field("product_category", T.StringType(), "STRING", nullable=False,
-          validation="enum:product_category"),
-    Field("quantity", T.IntegerType(), "INT", nullable=False,
-          validation="positive_integer"),
-    Field("unit_price", T.DoubleType(), "DOUBLE", nullable=False,
-          validation="positive_finite"),
-    Field("total_amount", T.DoubleType(), "DOUBLE", nullable=False,
-          validation="positive_finite"),
+    Field("sequence_number", T.IntegerType(), "INT", nullable=False),
+    Field("event_type", T.StringType(), "STRING", nullable=False),
+    Field("customer_id", T.IntegerType(), "INT", nullable=False),
+    Field("product_id", T.IntegerType(), "INT", nullable=False),
+    Field("product_category", T.StringType(), "STRING", nullable=False),
+    Field("quantity", T.IntegerType(), "INT", nullable=False),
+    Field("unit_price", T.DoubleType(), "DOUBLE", nullable=False),
+    Field("total_amount", T.DoubleType(), "DOUBLE", nullable=False),
     Field("event_ts", T.StringType(), "TIMESTAMP", nullable=False),
     # ---- V2-only fields ----
     Field("schema_version", T.IntegerType(), "INT", nullable=False,
-          is_v2=True, validation="enum:schema_version"),
+          is_v2=True),
     Field("session_id", T.StringType(), "STRING", is_v2=True),
     Field("order_id", T.StringType(), "STRING", is_v2=True),
-    Field("customer_segment", T.StringType(), "STRING", is_v2=True,
-          validation="enum:customer_segment"),
+    Field("customer_segment", T.StringType(), "STRING", is_v2=True),
     Field("country", T.StringType(), "STRING", is_v2=True),
     Field("region", T.StringType(), "STRING", is_v2=True),
     Field("product_brand", T.StringType(), "STRING", is_v2=True),
-    Field("discount_amount", T.DoubleType(), "DOUBLE", is_v2=True,
-          validation="non_negative_finite"),
-    Field("tax_amount", T.DoubleType(), "DOUBLE", is_v2=True,
-          validation="non_negative_finite"),
-    Field("shipping_amount", T.DoubleType(), "DOUBLE", is_v2=True,
-          validation="non_negative_finite"),
-    Field("currency", T.StringType(), "STRING", is_v2=True,
-          validation="enum:currency"),
-    Field("channel", T.StringType(), "STRING", is_v2=True,
-          validation="enum:channel"),
-    Field("device_type", T.StringType(), "STRING", is_v2=True,
-          validation="enum:device_type"),
+    Field("discount_amount", T.DoubleType(), "DOUBLE", is_v2=True),
+    Field("tax_amount", T.DoubleType(), "DOUBLE", is_v2=True),
+    Field("shipping_amount", T.DoubleType(), "DOUBLE", is_v2=True),
+    Field("currency", T.StringType(), "STRING", is_v2=True),
+    Field("channel", T.StringType(), "STRING", is_v2=True),
+    Field("device_type", T.StringType(), "STRING", is_v2=True),
     Field("campaign_id", T.StringType(), "STRING", is_v2=True),
     Field("promo_code", T.StringType(), "STRING", is_v2=True),
-    Field("payment_method", T.StringType(), "STRING", is_v2=True,
-          validation="enum:payment_method"),
+    Field("payment_method", T.StringType(), "STRING", is_v2=True),
     Field("payment_status", T.StringType(), "STRING", is_v2=True),
     Field("original_order_id", T.StringType(), "STRING", is_v2=True),
-    Field("refund_amount", T.DoubleType(), "DOUBLE", is_v2=True,
-          validation="positive_finite"),
+    Field("refund_amount", T.DoubleType(), "DOUBLE", is_v2=True),
     Field("return_reason", T.StringType(), "STRING", is_v2=True),
 ]
 
@@ -94,21 +69,6 @@ METADATA_FIELDS = [
 ]
 
 ALL_FIELDS = FIELD_REGISTRY + METADATA_FIELDS
-
-
-# --------------------------------------------------------------------------- #
-# Validation rule -> allowed-values mapping (used by add_reject_reason_native)
-# --------------------------------------------------------------------------- #
-VALIDATION_ENUMS = {
-    "event_type": ALLOWED_EVENT_TYPES,
-    "product_category": ALLOWED_PRODUCT_CATEGORIES,
-    "schema_version": (1, 2),
-    "customer_segment": ALLOWED_CUSTOMER_SEGMENTS,
-    "currency": ALLOWED_CURRENCIES,
-    "channel": ALLOWED_CHANNELS,
-    "device_type": ALLOWED_DEVICE_TYPES,
-    "payment_method": ALLOWED_PAYMENT_METHODS,
-}
 
 
 # --------------------------------------------------------------------------- #
@@ -202,15 +162,17 @@ def get_rejected_table_ddl(table_name: str) -> str:
     """Render CREATE TABLE DDL for the rejected/DLQ table."""
     return f"""
         CREATE TABLE IF NOT EXISTS {table_name} (
-            reject_reason   STRING,
-            kafka_topic     STRING,
-            kafka_key       STRING,
-            kafka_partition INT,
-            kafka_offset    BIGINT,
-            kafka_timestamp TIMESTAMP,
-            raw_payload     STRING,
-            rejected_ts     TIMESTAMP,
-            batch_id        BIGINT
+            reject_reason      STRING,
+            kafka_topic        STRING,
+            kafka_key          STRING,
+            kafka_partition    INT,
+            kafka_offset       BIGINT,
+            kafka_timestamp    TIMESTAMP,
+            raw_value          BINARY,
+            raw_payload        STRING,
+            raw_payload_base64 STRING,
+            rejected_ts        TIMESTAMP,
+            batch_id           BIGINT
         )
         USING iceberg
         PARTITIONED BY (days(kafka_timestamp))
